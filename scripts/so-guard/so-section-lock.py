@@ -1444,16 +1444,13 @@ def lock_head(so_path: str, out_path: str, force: bool = False,
     # ── 诱饵组（2026-11-27）─────────────────────────────────────────
     #
     # 必须在真锁箱【全部完成之后】：诱饵要用真 .text 的 CRC32 做自绑定，
-    # 而 .text 在 lock_head 期间不变（只有 .ncxh/.ncxhr/.ncks 被改），
-    # 所以此时取 .text 与真路径看到的完全一致。
+    # 而 .text 在 lock_head 期间不变（只有 .ncxh/.ncxhr/.ncks 被改）。
     #
     # ⚠️ 必须在 _encrypt_slots() 之后：否则诱饵槽会被 T4 的 boot_key
-    #    加密，而诱饵链的派生规则里没有这一步 → 攻击者解不出诱饵槽
-    #    → 诱饵立刻露馅（这正是「必须先做完真的再做假的」的原因）。
+    #    加密，而诱饵链的派生规则里没有这一步 → 攻击者解不出诱饵槽。
     #
     # ⚠️ 失败必须 fail-fast：诱饵段存在却填不进内容 = 段表里有 N 组
-    #    【全零】的平行段，攻击者一眼看出哪些是真的（全零的必然是没填的）。
-    #    这比不做诱饵更糟——它反过来成了「真段在这里」的路标。
+    #    【全零】段，那本身就是「真段在这里」的路标。
     n_bait = _detect_bait_groups(elf)
     if n_bait > 0:
         _txt = _text_bytes_of(elf)
@@ -1515,10 +1512,7 @@ def lock_head(so_path: str, out_path: str, force: bool = False,
 def _bait_specs(n):
     """返回 [(head_name, slot_name, ro_name, code_name, idx), ...]。
 
-    ⚠️ 段名必须与真段【平行】（.ncx → .ncx0），不能叫 .decoy/.bait——
-    那等于在段表上写「这条是假的」。
-    ⚠️ 与 nc_guard_decoy.c 的 section 名逐字一致。改这个名单
-    必须同步那个 .c 文件，以及 test.sh 的 V18 断言。
+    ⚠️ 与 nc_guard_decoy.c 的 section 名逐字一致。
     """
     return [('.ncxh%d' % i, '.ncks%d' % i, '.ncxhr%d' % i, '.ncx%d' % i, i)
             for i in range(n)]
@@ -1535,33 +1529,12 @@ _REAL_NAME_FOR_LEN = {
 def _rename_section_inplace(elf: 'Elf', sec, new_name: str) -> bool:
     """原地改段名（只改 shstrtab 里的字符串，不重写 ELF 结构）。
 
-    ═══ 为什么需要这个 ═══════════════════════════════════════════════
-    用户指出的破绽：`.ncx` 无后缀、`.ncx0/.ncx1` 带数字 ——
-    任何逆向者 2 秒内就知道"无后缀的是原件"。这是段表白送的答案。
+    ⚠️ 不能用 objcopy --rename-section：它会重写 ELF，而 lock/lock-head
+       已把链接期 sh_addr 写进 .nck/.ncks，任何段挪动都会让运行期基址
+       计算全错，崩溃点是 .ncxh 里的 SIGILL —— 症状完全不指向 objcopy。
 
-    只改【诱饵】的名字就能消除它：诱饵不被任何代码引用，叫什么都可以。
-    真段必须保留 `.ncx`（解锁链按名字查），但改完后段表长这样：
-
-        .ncx    ← 真的
-        .k3f9   ← 诱饵（随机名，与 .ncx 无任何命名规律）
-        .q7f2   ← 诱饵
-
-    攻击者再也无法靠"有没有数字后缀"定位真段。
-
-    ═══ 为什么不用 objcopy --rename-section ══════════════════════════
-    实测它会重写 ELF，而 `AGENTS.md §5.4` 明确警告：lock/lock-head 已把
-    链接期 sh_addr 写进 .nck/.ncks，任何段挪动都会让运行期基址计算全错，
-    且崩溃点是 .ncxh 里的 SIGILL —— 症状完全不指向 objcopy。
-
-    本函数只改 shstrtab 里的几个字节，实测段地址/偏移【完全不变】
-    （验证：改名前 .ncx addr=0x630，改名后仍 0x630）。
-
-    ═══ 关键约束 ═══════════════════════════════════════════════════
-    ⚠️ 新名长度必须 <= 原名长度，且剩余字节补 NUL。
-       段名在 shstrtab 里是 NUL 结尾的紧凑字符串，写超长会覆盖下一个段名。
-       诱饵原名如 `.ncxh0`(6B)，所以随机名也必须 <= 6B。
-    ⚠️ 新名不能与现有任何段名冲突（否则 readelf 显示重复，反而更可疑）。
-    ⚠️ 新名不能用 `.` 结尾或含空格/非打印字符 —— readelf 会显示乱码。
+    ⚠️ 新名长度必须 <= 原名长度（段名在 shstrtab 里是紧凑 NUL 结尾字符串，
+       写超长会覆盖下一个段名）。
     """
     raw = new_name.encode('ascii')
     if len(raw) > len(sec['name']):
@@ -1579,18 +1552,13 @@ def _random_section_name(elf: 'Elf', maxlen: int, taken: set,
                          want_len: int = 0) -> str:
     """生成与真实段名同风格、且不冲突的随机名。
 
-    ⚠️ 三条「不能做」，都是 2026-11-28 实测段表后修出来的：
+    ⚠️ 三条「不能做」：
       ① 不能叫 .decoy0 / .bait0 —— 等于写「我是假的」
-      ② 不能以数字开头（如 .1ln）—— 真实段名都是字母开头
-         （.text/.rodata/.data/.bss/.got/.plt 无一例外）
-      ③ 不能长短不一（.1ln 与 .rerq 混排）—— 同一批段名长度参差，
-         比原方案（统一的 .ncx0/.ncx1）更可疑
+      ② 不能以数字开头 —— 真实段名都是字母开头
+      ③ 不能长短不一 —— 长度参差本身就是筛除线索
 
-    策略：`点 + 字母开头 + 字母数字`，总长固定 want_len（= 对应真段名
-    长度）。这样段表里看起来像"同一套命名体系下的不同成员"，
-    而不是"有人随机生成的名字"。
-
-    want_len 为 0 时退化为 maxlen。
+    策略：`点 + 字母开头 + 字母数字`，总长固定 want_len
+    （= 对应真段名长度）。want_len 为 0 时退化为 maxlen。
     """
     import string
     import random
@@ -1613,13 +1581,6 @@ def _random_section_name(elf: 'Elf', maxlen: int, taken: set,
 
 def _resize_section(elf: 'Elf', sec, new_size: int) -> bool:
     """把段的 sh_size 改成 new_size（只改段表，不挪数据）。
-
-    ⚠️ 为什么必须这么做：诱饵段在 C 里声明成固定大小（8192B 的 .ncx0），
-    而真 .ncx 实测只有 188B。若不裁，段表上是
-        .ncx   0xbc    ← 真
-        .ncx0  0x2004  ← 诱饵
-    大小差 43 倍，攻击者 `readelf -S | sort -k2` 一眼就认出哪个是真的，
-    诱饵全部失效。裁到同尺寸后两组无法区分。
 
     ⚠️ 只能缩小不能放大（放大要挪数据、改 sh_offset，会破坏后续段）。
     调用方负责保证 new_size <= 当前 size。
@@ -1658,14 +1619,13 @@ def bait_groups(so_path: str, out_path: str, n_groups: int,
     """给诱饵段填入自洽内容（在 --lock-head 之后调用）。
 
     参数：
-      text_src  用于派生诱饵 head 明文的【真实代码字节】。必须来自
-                已链接的 .text（攻击者反汇编确认是 ARM64 后才会相信）。
-      cert      真证书 SHA-256（32B）。诱饵 .ncx 必须用【真证书】派生
-                k_so —— 否则攻击者拿真证书解得乱码，立刻排除这组。
+      text_src  诱饵 head 明文的来源，必须是已链接 .text 的真实代码
+                （攻击者反汇编确认是 ARM64 后才会相信）。
+      cert      真证书 SHA-256（32B）。诱饵 .ncx 用真证书派生 k_so，
+                否则攻击者拿真证书解出乱码，立刻排除这组。
       package   真包名。同上，HKDF info 里含包名。
 
-    返回 0 成功 / 1 失败。**失败必须 fail-fast**：静默跳过会让「以为
-    加了诱饵其实没加」重演（.comment 失效三个月那次就是这类错误）。
+    返回 0 成功 / 1 失败。失败必须 fail-fast。
     """
     if len(cert) != 32:
         print('❌ bait_groups 需要 32 字节证书（诱饵 .ncx 必须用真证书派生）',
@@ -1711,26 +1671,12 @@ def bait_groups(so_path: str, out_path: str, n_groups: int,
 
     # ── 尺寸对齐：诱饵段必须与真段【同量级但不同值】───────────────
     #
-    # ⚠️⚠️ 这里有两个互相拉扯的要求，2026-11-27 两版都没做对：
+    # 精确相等不自然（自然编译不会产生两个字节数相同的段），
+    # 差太多则一眼可排除。取真段 ±4% 浮动：真段既不在排序首尾，
+    # 数值又互不相同，也没有形成"偏小/偏大"的簇。
     #
-    #   第一版：诱饵容量直接用链接期大小（8196B / 真段 192B）
-    #           → 差 42 倍，攻击者 `readelf -S | sort -k6` 一眼认出真段。
-    #   第二版（修完）：把诱饵裁到【与真段逐字节相等】
-    #           → 三份 11344B / 3760B 精确相同。这个也不自然：
-    #             自然编译绝不会产生两个字节数完全相等的段，
-    #             而且"数值完全相同"本身就是人造痕迹。
-    #
-    # 现在：同量级、不同值。真段 N，诱饵在 N 的 ±4% 内浮动（下限保证
-    # 不为 0）。效果：
-    #   · 按大小排序，真段既不在首也不在尾，位置随机 → 排序法失效
-    #   · 三份数值互不相同 → 没有"三胞胎"这种人造感
-    #   · 仍在同一数量级 → 不能用"大小差太多"排除诱饵
-    #
-    # ⚠️ 浮动幅度不能太大：超过 ~10% 就会形成"明显偏小/偏大"的簇，
-    #    攻击者可以按簇排除。4% 是实测下来既能打破相等、又不形成簇的值。
-    #
-    # ⚠️ 只能缩小不能放大（放大要挪数据、改后续所有 sh_offset，
-    #    会破坏已有段地址）。所以调用方给的 capacity 必须 >= 真段 × 1.04。
+    # ⚠️ 只能缩小不能放大（放大要挪数据、改后续所有 sh_offset）。
+    #    调用方给的 capacity 必须 >= 真段 × 1.04。
     real_head = elf.find(HEAD_NAME)
     real_code = elf.find(SECTION_NAME)
     real_ro = elf.find(HEAD_RO_NAME)
@@ -1801,22 +1747,10 @@ def bait_groups(so_path: str, out_path: str, n_groups: int,
 
     # ── 段名随机化：消除「无后缀 = 原件」这个白送的答案 ──────────────
     #
-    # 用户指出的破绽（2026-11-28）：`.ncx` 无后缀、`.ncx0/.ncx1` 带数字，
-    # 任何逆向者 2 秒就知道哪个是真的 —— 段表白送答案。
+    # 真段保留 `.ncx`（解锁链按名字查），诱饵改成随机名，
+    # 段表里再也看不出"哪个是原件"。
     #
-    # 只改【诱饵】的名字即可：它们不被任何代码引用，叫什么都可以。
-    # 真段必须保留 `.ncx`（解锁链 ncg_find_section 按名字查），
-    # 但改完后段表变成：
-    #     .ncx    ← 真的
-    #     .k3f9   ← 诱饵，随机名，与 .ncx 无命名规律
-    #     .q7f2   ← 诱饵
-    # "没有数字后缀"这条线索彻底消失。
-    #
-    # ⚠️ 改完必须【重新收集】段引用：found 里的 dict 是 Elf 解析时的对象，
-    #    _rename_section_inplace 会同时更新 sec['name']，但后续代码用
-    #    head['offset'] / head['size'] 仍然有效（只改了名字）。
-    # ⚠️ 失败必须 fail-fast：若某个诱饵改名失败而其他成功，段表会出现
-    #    "一半随机一半带数字"的形态 —— 那比不改更可疑。
+    # ⚠️ 失败必须 fail-fast：一半随机一半带数字比不改更可疑。
     if n_groups > 0:
         taken = set(s['name'] for s in elf.sections)
         for head, slot, ro, code, idx in found:
@@ -2094,14 +2028,10 @@ def _pick_code_region(text: bytes, want: int, seed: int) -> bytes:
 
 
 def _detect_bait_groups(elf: 'Elf') -> int:
-    """数产物里实际存在几组诱饵段（.ncxhN/.ncksN/.ncxhrN 三个都在才算一组）。
+    """数产物里还有几组未改名的诱饵段（.ncxhN/.ncksN/.ncxhrN 齐全才计）。
 
-    ⚠️ 不能靠 NCG_BAIT_N 宏取数：宏在 C 编译单元里，Python 侧看不到，
-    而且产物可能是用旧版 nc_guard_decoy.c 编的（组数不同）。
-    以【产物段表为准】才与"实际要填几组"一致。
-
-    只有三件套齐全才计入：缺一组的产物无法构成"平行同构"的干扰，
-    强行填反而会在段表上留下不对称痕迹。
+    ⚠️ 只在首次锁箱有效。bait_groups() 填完内容会改名，重复锁箱时返回 0。
+    ⚠️ 不能靠 NCG_BAIT_N 宏取数：宏在 C 编译单元里，Python 侧看不到。
     """
     n = 0
     while True:
