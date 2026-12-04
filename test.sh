@@ -1720,5 +1720,45 @@ V17DRV
     fi
 fi
 
+# ── V18 解锁链是否真被 VMP 化（2026-12-05 新增）─────────────────────
+#
+# 问题：nc_guard_boot.c 里 9 个标了 NC_VMP_FUNC 的函数，编译时可能被
+# Amice 以 "non-call address uses" 为由【静默跳过】。跳过时构建全绿、
+# CI 全绿、产物照样跑 —— 只有 .ncxh 里的解锁逻辑从 VM 字节码退化成
+# 明文 ARM64。换 Amice bundle / 改编译选项都可能触发，而此前没有任何
+# 手段能发现（唯一办法是手工解 .ncxh 数指令，太绕）。
+#
+# 判据：解开 .ncxh 后数 br/blr。VM 包装器的特征是大量间接跳转；
+# 未 VM 化的普通函数几乎没有。阈值 3 见 check-vmp.py 的 BR_THRESHOLD。
+#
+# ⚠️ 必须"没锁箱时跳过"而不是"没锁箱时通过"：fixture 样本本来就不带
+#    .ncxh 段，那时跑只会输出 SKIP —— 若把 SKIP 当 ok 计数，等真包
+#    接进来时会掩盖真实失效。故这里显式区分。
+echo "── V18 解锁链 VMP 化验证 ──"
+# ⚠️ 必须用 l2.so（走过 --lock-head 的产物，.ncxh 在这里），
+#    不能用 l1.so（只锁了 .ncx，没有 .ncxh）—— 用错文件会报"解密失败"
+#    而不是"未 VMP 化"，误导排查方向。
+_VMP_TARGET=""
+for _c in "$W/l2.so" "$W/v7l2.so"; do
+    [ -f "$_c" ] && { _VMP_TARGET="$_c"; break; }
+done
+if [ -z "$_VMP_TARGET" ]; then
+    skip "V18 找不到锁箱产物（l1.so 不存在），跳过"
+elif [ ! -f "$GUARD_DIR/check-vmp.py" ]; then
+    skip "V18 无 check-vmp.py，跳过"
+elif python3 "$GUARD_DIR/check-vmp.py" "$_VMP_TARGET" >"$W/vmp.out" 2>&1; then
+    ok "V18 .ncxh 解锁链已 VM 化（检测到间接跳转特征）"
+else
+    if grep -q '^SKIP:' "$W/vmp.out"; then
+        skip "V18 该产物无 .ncxh 段（未锁箱样本），不适用"
+        echo "     → 真包产物此项必须为 ✓；若为 ⚠ 说明断言没接到产物上" >&2
+    else
+        bad "V18 解锁链未被 VMP 化 —— NC_VMP_FUNC 静默失效"
+        sed 's/^/     /' "$W/vmp.out" >&2
+        echo "     → 检查构建日志有无: skip function \"ncg_*\": non-call address uses" >&2
+        echo "     → 或 Amice bundle 的 @llvm.used 豁免补丁是否还在" >&2
+    fi
+fi
+
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="
