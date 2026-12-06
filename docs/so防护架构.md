@@ -44,6 +44,43 @@
 > **不写具体大小和函数数**：它们随 amice profile、模块组合、VMP 覆盖率变化。
 > 要查当前值，看产物 `readelf -SW` + 构建日志的 `skip function` 清单。
 
+### 0.1b ⚠️ 2026-12-05 更正：解锁链的 VMP 覆盖率是 0/9（不是"已经保护了"）
+
+> **这一条推翻了此前多处文档的表述，读到旧说法以此为准。**
+
+此前 `nc_guard_boot.c` 里 9 个函数标了 `NC_VMP_FUNC`，文档据此说
+"`.ncxh` 的解锁器有指令级 VMP"。**实测不成立**，两层原因：
+
+1. **`make-zip-lib.sh` 的 VMP 清单漏了 `nc_guard_boot`**
+   —— 该文件走的是普通编译分支，`-fpass-plugin` 都没挂，注解是死代码。
+   （2026-12-05 已修：进 `_vmp=1`，并补 `AMICE_VM_ONLY_ANNOTATED=1`）
+2. **修好第 1 条后，9 个函数仍被 Amice 逐个跳过**，原因是它的技术上限：
+
+   | 原因 | 个数 | 原文 |
+   |---|---|---|
+   | VM 寄存器不足 | 6 | `VM x-register budget exceeded: x0..x31 are available` |
+   | 含 undef/poison | 1+ | `undef/poison values must be frozen before VM materialization` |
+
+   即：Amice 的 VM 只有 32 个通用寄存器，而这些函数（RC4 的 S 盒、
+   ELF 解析、解段主流程）局部变量太多，压不进去。
+
+**所以现状是**：解锁链的静态保护**只有 RC4 加密**，没有 VM 化。
+`.ncxh` 解开后是 940 条可读 ARM64。
+
+**怎么确认这一点**（不要靠猜，两条路都给）：
+```bash
+# ① 构建日志：被跳过的函数与原因（RUST_LOG=amice=debug 已默认开）
+gh run view <run-id> --log | grep 'skip function'
+# ② 产物：目标函数尺寸没变 = 没 VM 化（VM 化后会缩成 <100B 的壳）
+llvm-nm -S --defined-only libnox.a | grep ncg_head_unlock   # 仍 1524B
+```
+
+> ⚠️ **别再根据「`.ncxh` 大小没变」推断"VMP 把逻辑抽走了"** ——
+> 版本记录 v0.9.65 里这条推断是错的。`.ncxh` 不变恰恰是因为没虚拟化。
+
+**要真正提升覆盖率**需降低这些函数的寄存器压力（拆函数 / 少用局部变量），
+属结构性改造，不是改个开关。评估与清单见 `docs/VMP覆盖清单.md`。
+
 ### 0.2 `.ncx` 不是 VMP 段
 
 新手最容易搞错的一点：

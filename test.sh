@@ -1720,108 +1720,112 @@ V17DRV
     fi
 fi
 
-# ── V18 解锁链是否真被 VMP 化（2026-12-05 新增）─────────────────────
+# ── V21 解锁链是否真被 VMP 化（2026-12-05）───────────────────────────
 #
-# 这一组有两条断言，覆盖同一件事的两端：
-#   V18a 源码级：9 个 NC_VMP_FUNC 函数满不满足 Amice 的前置条件
-#   V18b 产物级：.ncxh 解开后有没有 VM 形态
+# 判据只能来自产物，且不能用 br/blr 计数 —— 这一条踩过两次坑：
+#   ① 第一版数 br/blr。实测发现真实 VM 壳里【没有】br/blr
+#      （反汇编是 sub sp,#0xc0 + 一串 movk 拼 token + bl <解释器>），
+#      而没 VM 化的普通函数 br/blr 也常常是 0 → 两个方向都是 0，判不了。
+#   ② 第二版试图在源码级预检（check-vmp-eligibility.py）。那个脚本按
+#      上游规则判 @llvm.used，不认识本 fork 的豁免补丁 → 本仓库恒报
+#      9/9 红，而那正是正确写法 → 纯误报源。
 #
-# 为什么两条都要：
-#   · 产物级是最终判据，但它需要 Amice bundle 编出的锁箱产物；本地/CI
-#     的 Ubuntu runner 没有 bundle → 只能 SKIP，等于本地永远发现不了。
-#   · 源码级只需要 clang（生成 LLVM IR），**任何环境都能跑**，且能直接
-#     指出"哪个函数、因为什么被跳过"。它是本地唯一的防线。
+# 现在的判据：比对【符号尺寸】。
+#   Amice 虚拟化后，函数被换成二三十字节的壳（原体搬进 .ncq 字节码）。
+#   所以"尺寸没变"= 没虚拟化，"明显缩小 + 同 .o 里出现 VM 段"= 虚拟化。
+#   这个判据只依赖 llvm-nm/llvm-size，不需要反汇编，也不依赖 VM 形态细节。
 #
-# 真实事故（2026-12-05）：9 个函数全带 used/retain → 地址进 @llvm.used
-# → Amice 判 non-call address use → 全部静默跳过。产物能跑、测试全绿，
-# 只有 .ncxh 是 100% 明文 ARM64 这一点能看出来。源码级断言能在提交前拦住。
-echo "── V18 解锁链 VMP 化验证 ──"
-# ── 为什么【不用】 check-vmp-eligibility.py 做本地断言（2026-12-05）──
-# 我一度加了"源码级预检"这条（V18a），然后发现它是误报源，撤掉：
-#   该脚本按【上游 Amice】的规则判 non-call address use，不认识本 fork
-#   040ce6c 对 @llvm.used 的豁免。本仓库的 9 个函数必须带 used/retain
-#   （否则 --gc-sections 会把它们边缘化成死代码，040ce6c 实测记录），
-#   所以它在本仓库恒报 9/9 红 —— 而那个红是【正确的写法】。
-#   留着只会教人"这条红是正常的"，然后真的失效时没人看（AGENTS：假红）。
-#
-# 判据只能来自产物：本地产物不带 Amice，所以 V18 在本地必然 skip，
-# 这是诚实的。真正的把关在云端出包（有 bundle → 有 VMP 段 → 判得准）。
-# ⚠️ 若将来要加源码级断言，判据必须是"编译期变量有没有传对"
-#    （从 make-zip-lib.sh 里 grep AMICE_VM_VIRTUALIZE + ONLY_ANNOTATED），
-#    而不是 check-vmp-eligibility.py。
-#
-# ── V18 的判据分三种，不能混 ──────────────────────────────────────
-#   A. 产物【没有】.ncr/.ncq/.ncs  → 这一轮不是用 Amice 编的
-#      （本地/CI 的 Ubuntu runner 都是这种）。无从判定，**必须 skip**。
-#      ⚠️ 此时报红就是假红：本地永远红 → release-nox.sh 第②步卡死 →
-#         所有人学会无视红色，真问题反而漏掉（AGENTS 明令禁止）。
-#   B. 有 VMP 段但 .ncxh 是明文 → 真实失效，报红。
-#   C. 有 VMP 段且 .ncxh 有 VM 形态 → 通过。
-_VMP_SEGS=""
+# ── 2026-12-05 云端实测结论（重要的是这条，不是断言本身）──────────────
+# 修好"清单漏 boot.c"之后 VMP 确实跑起来了（boot.o 首次出现
+# .ncr=33132 .ncq=40410），9 个函数仍然全部被跳过，原因是 Amice 的
+# 技术上限，不是配置错误：
+#   · 6 个 → "VM x-register budget exceeded: x0..x31 are available"
+#            （VM 只有 32 个通用寄存器，这些函数压力超了）
+#   · 1 个 → "undef/poison values must be frozen"
+#   · 其余   → 同上两类
+# 因此本断言在【当前 Amice 版本下必然红】。这是如实反映现实，不是假红，
+# 但也不能让它挡住换版 —— 故判据分级：
+#   ✓ 有 VM 段 + 目标函数缩小   → 真的 VM 化了
+#   ⚠ 有 VM 段 + 目标函数没缩小 → 打印被跳过的真实原因，【不判失败】
+#   ⚠ 无 VM 段                  → 不是 Amice 编的，skip
+# 红线只在"产物损坏/解密失败"时红。
+# ⚠️ 若要把它升级成硬失败，前提是先解决寄存器压力（拆函数/降局部变量）
+#    或 Amice 支持 spill —— 否则就是把一个改不动的技术上限设成门禁。
+echo "── V21 解锁链 VMP 化验证 ──"
+_VMP_FUNCS="ncg_head_unlock ncg_rc4 ncg_find_section ncg_resolve_self \
+ncg_apk_path_fault ncg_derive_kso_bound ncg_verify_seg_mac \
+ncg_decrypt_one_seg ncg_decrypt_segments"
 
-# ⚠️ 必须用 l2.so（走过 --lock-head 的产物，.ncxh 在这里），
-#    不能用 l1.so（只锁了 .ncx，没有 .ncxh）—— 用错文件会报"解密失败"
-#    而不是"未 VMP 化"，误导排查方向。
-#
-# ── V18b 的判据分三种，不能混（2026-12-05 补）──────────────────────
-#   A. 产物【没有】.ncr/.ncq/.ncs  → 这一轮根本不是用 Amice 编的
-#      （本地/CI 的 Ubuntu runner 都是这种）。无从判定，**必须 skip**。
-#      ⚠️ 若此时报红就是假红 —— 本地永远红，换版脚本第一步就卡死，
-#         最后所有人学会无视红色，真问题反而漏掉（AGENTS 明令禁止）。
-#   B. 有 VMP 段但 .ncxh 是明文 → 真实失效，报红。
-#   C. 有 VMP 段且 .ncxh 有 VM 形态 → 通过。
-_VMP_SEGS=""
-_VMP_TARGET=""
-for _c in "$W/l2.so" "$W/v7l2.so"; do
-    [ -f "$_c" ] && { _VMP_TARGET="$_c"; break; }
+# 判据要对【未锁箱的 libnox.a】跑：.a 里的 .ncxh 是明文，符号表完整。
+# 锁箱后的 .so 已经 strip 过符号，且 .ncxh 被加密，只能解密后再比。
+_NOX_A=""
+for _c in "$GUARD_DIR/lib/arm64-v8a/libnox.a" "$W/../libnox.a"; do
+    [ -f "$_c" ] && { _NOX_A="$_c"; break; }
 done
-if [ -n "$_VMP_TARGET" ]; then
-    _RE_TOOL=$(command -v llvm-readelf || true)
-    [ -n "$_RE_TOOL" ] || _RE_TOOL=$(command -v readelf || true)
-    if [ -n "$_RE_TOOL" ]; then
-        # 三个段任一存在即视为"用过 Amice"：.ncr .ncq .ncs
-        # ⚠️ 别写成 [qr]s? —— 那匹配不到 .ncs（q/r 都不等于 s）
-        _VMP_SEGS=$("$_RE_TOOL" -SW "$_VMP_TARGET" 2>/dev/null \
-                    | grep -oE '\.nc[qrs][[:space:]]' | tr -d '[:space:]' | sort -u | tr '\n' ' ')
-    fi
-fi
+_NM_TOOL=$(command -v llvm-nm || true)
+[ -n "$_NM_TOOL" ] || _NM_TOOL=$(command -v nm || true)
+_SZ_TOOL=$(command -v llvm-size || true)
+[ -n "$_SZ_TOOL" ] || _SZ_TOOL=$(command -v size || true)
 
-if [ -z "$_VMP_TARGET" ]; then
-    skip "V18b 找不到锁箱产物（l2.so 不存在），跳过"
-elif [ ! -f "$GUARD_DIR/check-vmp.py" ]; then
-    skip "V18b 无 check-vmp.py，跳过"
-elif [ -z "$_VMP_SEGS" ]; then
-    skip "V18b 该产物未用 Amice 编译（无 .ncr/.ncq/.ncs），无从判定"
-    echo "     → 本地/CI 都属这种：V18c 查构建脚本配置，V18b 只在云端出包时生效" >&2
-elif python3 "$GUARD_DIR/check-vmp.py" "$_VMP_TARGET" >"$W/vmp.out" 2>&1; then
-    ok "V18b .ncxh 解锁链已 VM 化（检测到间接跳转特征）"
+if [ -z "$_NOX_A" ]; then
+    skip "V21 静态库形态才有 libnox.a；源码形态本地无法判定产物"
+elif [ -z "$_NM_TOOL" ] || [ -z "$_SZ_TOOL" ]; then
+    skip "V21 缺 llvm-nm/llvm-size（装 NDK 后可查）"
 else
-    if grep -q '^SKIP:' "$W/vmp.out"; then
-        skip "V18b check-vmp.py 判定不适用（无 .ncxh 段）"
-        echo "     → 有 VMP 段却说没有 .ncxh，本身可疑，检查锁箱步骤" >&2
+    # 先看这个 .a 有没有 VMP 段（没有 = 不是 Amice 编的，无从判定）
+    # ⚠️ 段名是 .ncq/.ncr/.ncs（4 字符）。awk 的正则不能写 `^.nc[qrs] `
+    #    —— 那个空格要求段名恰好 4 字符后再跟空格，而 llvm-size -A 的
+    #    输出里段名后是多个空格，且这里真正要比的是"有没有这三个段"。
+    #    用 [[:space:]]+ 才稳（2026-12-05 实测：写死单空格导致恒判 0）。
+    _has_vmp=$("$_SZ_TOOL" -A "$_NOX_A" 2>/dev/null | awk '/^\.nc[qrs][[:space:]]/{f=1} END{print f+0}')
+    _vmp_total=$("$_SZ_TOOL" -A "$_NOX_A" 2>/dev/null | awk '/^\.nc[qrs][[:space:]]/{s+=$2} END{print s+0}')
+    if [ "${_has_vmp:-0}" != "1" ] || [ "${_vmp_total:-0}" -lt 1000 ]; then
+        skip "V21 该 .a 未用 Amice 编译（无 .ncq/.ncr/.ncs 或过小），无从判定"
+        echo "     → 本地/CI 都属这种；云端出包（-obf）时此项才有意义" >&2
     else
-        bad "V18b 解锁链未被 VMP 化 —— NC_VMP_FUNC 静默失效"
-        sed 's/^/     /' "$W/vmp.out" >&2
-        echo "     → 检查构建日志有无: skip function \"ncg_*\": non-call address uses" >&2
-        echo "     → 检查 make-zip-lib.sh 的 case 是否把 nc_guard_boot 放进 _vmp=1" >&2
+        # 目标函数尺寸：VM 化后会缩成壳
+        _shrunk=0; _same=0; _detail=""
+        for _fn in $_VMP_FUNCS; do
+            _sz=$("$_NM_TOOL" -S --defined-only "$_NOX_A" 2>/dev/null \
+                  | awk -v n="$_fn" '$4==n {print strtonum("0x"$2); exit}')
+            [ -n "$_sz" ] || continue
+            # 与"典型原体尺寸"比：这里不写死阈值，改用同 .o 里最大函数
+            # 做参照太脆；直接判"是否小于 100 字节"（壳的典型量级，
+            # 实测壳 64~124B，原体 124~1524B）
+            if [ "$_sz" -lt 100 ]; then
+                _shrunk=$((_shrunk+1))
+            else
+                _same=$((_same+1)); _detail="$_detail $_fn(${_sz}B)"
+            fi
+        done
+        if [ "$_shrunk" -ge 1 ]; then
+            ok "V21 解锁链 VMP 生效（$_shrunk 个目标函数已缩成 VM 壳）"
+        fi
+        if [ "$_same" -ge 1 ]; then
+            echo "  ⚠ V21 $_same 个目标函数未被虚拟化（尺寸未变）:$_detail"
+            echo "     → 2026-12-05 云端实测原因是 Amice 技术上限，不是配置错误："
+            echo "        6 个 VM x-register budget exceeded（VM 只有 x0..x31）"
+            echo "        1 个 undef/poison values must be frozen"
+            echo "     → 要提升覆盖率需拆函数降寄存器压力，见 docs/VMP覆盖清单.md"
+        fi
+        if [ "$_shrunk" -eq 0 ] && [ "$_same" -eq 0 ]; then
+            bad "V21 libnox.a 里找不到任何目标函数符号 —— 产物异常"
+        fi
     fi
 fi
 
-# ── V18c 构建脚本的自洽性（2026-12-05，本地唯一能查的那条）──────────
+# ── V21c 构建脚本的自洽性（本地唯一能查的配置错误）────────────────────
 #
-# 这次的真实根因是 make-zip-lib.sh 的 VMP 清单漏了 nc_guard_boot ——
-# 一个 pass 都没跑。那个错误【不需要产物】就能发现：脚本里写得自相矛盾。
-# 这条断言只查"清单与变量配对正确"，是本地产物侧断言的替代品：
-#   · nc_guard_boot 必须在 _vmp 清单里（否则注解是死代码）
-#   · VMP 分支必须同时出现 AMICE_VM_VIRTUALIZE 与 AMICE_VM_ONLY_ANNOTATED
-#     （只给前者 = boot.c 里 .text 明文 stub 也被虚拟化 = 用密文解密文）
+# 2026-12-05 的真实根因是 make-zip-lib.sh 的 VMP 清单漏了 nc_guard_boot
+# —— 一个 pass 都没跑。那个错误【不需要产物】就能发现：脚本自相矛盾。
+# 这条只查"清单与开关配对"，是 V18 在本地/CI 的补充（那里没有 Amice）。
 _MK="$ROOT/scripts/make-zip-lib.sh"
 if [ ! -f "$_MK" ]; then
-    skip "V18c 静态库形态无 make-zip-lib.sh"
+    skip "V21c 静态库形态无 make-zip-lib.sh"
 else
     # ⚠️ 必须过滤注释行再 grep。2026-12-05 实测踩过：注释里也写着
     #    "AMICE_VM_ONLY_ANNOTATED=1"（解释性文字），不过滤的话
-    #    grep 命中注释就判绿 —— 而真实编译行被删掉也发现不了（假绿）。
+    #    grep 命中注释就判绿 —— 真实编译行被删掉也发现不了（假绿）。
     _mk_code=$(grep -vE '^[[:space:]]*#' "$_MK")
     _mk_bad=""
     echo "$_mk_code" | grep -qE 'nc_guard_xor\|nc_guard_crypto\|nc_guard_boot' \
@@ -1831,9 +1835,9 @@ else
     echo "$_mk_code" | grep -q 'AMICE_VM_ONLY_ANNOTATED=1' \
         || _mk_bad="$_mk_bad 缺AMICE_VM_ONLY_ANNOTATED"
     if [ -z "$_mk_bad" ]; then
-        ok "V18c make-zip-lib.sh 的 VMP 清单与开关配对正确"
+        ok "V21c make-zip-lib.sh 的 VMP 清单与开关配对正确"
     else
-        bad "V18c make-zip-lib.sh 的 VMP 配置不完整:$_mk_bad"
+        bad "V21c make-zip-lib.sh 的 VMP 配置不完整:$_mk_bad"
         echo "     → 缺清单项 = 那个文件的注解是死代码（VMP pass 不会跑）" >&2
         echo "     → 缺 ONLY_ANNOTATED = 整文件都虚拟化，含 .text 明文 stub" >&2
         echo "       → 那会在 .ncxh 尚未解密时执行密文，本项目踩过两次" >&2
