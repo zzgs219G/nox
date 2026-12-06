@@ -499,23 +499,25 @@ void khmac_final(khmac_ctx *ctx,uint8_t out[32]){
  *   prk = HMAC(salt, ikm)
  *   okm = T(1)||T(2)||... , T(i)=HMAC(prk, T(i-1)||info||i)
  */
-NC_VMP_FUNC
-/* ── HKDF 拆成两段（2026-12-07）：为让 Amice 能虚拟化 ─────────────
+
+/* ── HKDF（2026-12-07 拆成三块，为让 Amice 能虚拟化）───────────────
  *
- * 拆之前 khkdf_sha256 是一个函数，Amice 报：
- *   register pressure while lowering Some(Call): values=16 temps=14
- *   vregs=32 free=0: VM x-register budget exceeded
- * 原因：6 个入参 + out/out_len + prk/t/msg 三个栈数组 + 5 个循环变量
- * = 16 个活跃值，VM 的 x0..x31 全被占满。
+ * 拆之前 khkdf_sha256 是一个函数，Amice 报 values=16 temps=14
+ * → VM x-register budget exceeded（x0..x31 是 VM 的全部寄存器）。
  *
- * 拆法：按 RFC 5869 天然的两步分界
- *   extract: PRK = HMAC(salt, IKM)          —— 2 个入参 + 1 个出参
- *   expand : T(i) = HMAC(PRK, T(i-1)||info||i) —— 4 个入参 + 2 个出参
- * 每半的活跃值都降到个位数，寄存器压力不再是瓶颈。
+ * 三轮实验的轨迹（别重试第四轮，详见 docs/VMP覆盖清单.md §2.3）：
+ *   原始 khkdf_sha256     values=16 temps=14  ❌
+ *   一轮 khkdf_expand     values=12 temps=17  ❌
+ *   二轮 khkdf_expand     values= 8 temps=21  ❌
+ * → values+temps 恒在 29~30，贴着上限。拆只是让数字搬家，总量不减。
  *
- * ⚠️ 语义必须逐字节不变：这是与 so-section-lock.py 的跨语言契约，
- *    拆完要跑 test-so-lock.sh 的 T32 对拍（RFC 5869 测试向量）。
- * ⚠️ 两个子函数也标 NC_VMP_FUNC —— 拆出来就是为了被虚拟化。 */
+ * 最终拆成三块，其中两块已 VM 化：
+ *   khkdf_extract       ✅ VM 化 —— PRK = HMAC(salt, IKM)
+ *   khkdf_expand_block  ✅ VM 化 —— 单块 T(i) = HMAC(PRK, Tprev||info||i)
+ *   khkdf_expand        ❌ 明文 —— 只剩循环调度，不含秘密
+ *
+ * ⚠️ 语义必须逐字节不变：这是与 so-section-lock.py 的跨语言契约。
+ *    改这里必须跑 RFC 5869 官方测试向量（TC1/TC3）+ T32 对拍。 */
 
 /* HKDF-Extract：PRK = HMAC-SHA256(salt, IKM)。salt 为空按 RFC 用全零。 */
 NC_VMP_FUNC
@@ -525,13 +527,7 @@ void khkdf_extract(const uint8_t *ikm, size_t ikm_len,
     khmac_sha256(salt, salt_len, ikm, ikm_len, prk);
 }
 
-/* HKDF-Expand：T(i) = HMAC(PRK, T(i-1) || info || i)，拼到 out_len 字节。
- * ⚠️ info 严禁截断——第一版写了 `if(info_len>32) info_len=32`，
- *    RFC 测试向量因此全错（34104666... vs 3cb25f25...）。 */
-NC_VMP_FUNC
-/* 单块展开：T = HMAC(PRK, Tprev || info || counter)。
- * 2026-12-07 二次拆分：expand 主体里 values=12 temps=17 仍超寄存器预算，
- * 把"拼 msg + 一次 HMAC"拆出来，循环体只剩搬运（4 个变量）。
+/* HKDF-Expand 单块：T = HMAC(PRK, Tprev || info || counter)。
  * ⚠️ prev==NULL 表示第一块（counter=1），此时不拼 T(i-1) —— 与 RFC 一致。 */
 NC_VMP_FUNC
 static void khkdf_expand_block(const uint8_t prk[32],
@@ -552,6 +548,9 @@ static void khkdf_expand_block(const uint8_t prk[32],
     memset(msg, 0, sizeof msg);
 }
 
+/* HKDF-Expand 主循环：T(1)||T(2)||... 拼到 out_len。
+ * ⚠️ info 严禁截断——第一版写了 `if(info_len>32) info_len=32`，
+ *    RFC 测试向量因此全错（34104666... vs 3cb25f25...）。 */
 NC_VMP_FUNC
 void khkdf_expand(const uint8_t prk[32],
                   const uint8_t *info, size_t info_len,

@@ -125,67 +125,30 @@ for abi in arm64-v8a armeabi-v7a; do
     echo "[$abi] 编译器: $CC"
     for f in $LIB_SRCS; do
         # shellcheck disable=SC2086
+        # ── VMP 清单（2026-12-07 实测校准，逐函数结果见 docs/VMP覆盖清单.md）
         #
-        # ⚠️⚠️ VMP 清单（2026-11-12：恢复 + 覆盖 .ncxh 解锁器）──────────
+        # 三类文件必须用不同模式，这是踩出来的（2026-12-05 给三个文件统一加
+        # AMICE_VM_ONLY_ANNOTATED=1，结果 crypto/xor 的 VMP 全丢）：
         #
-        # ── 历史 ────────────────────────────────────────────────────
-        # 2026-11-06 ~ 2026-11-11：nc_guard_xor | nc_guard_crypto 整文件开。
-        # 2026-11-11：实测零信息逆向 17 分钟用 unicorn 执行绕过，遂全关。
-        # 2026-11-12：**部分恢复**，且扩大到 .ncxh 解锁器（见下）。
+        #   nc_guard_crypto / nc_guard_xor —— 文件级全量（_vmp_annotated=0）
+        #     源码里【没有】annotate（xor.c 头注释写明"VMP 与 annotate 互斥，
+        #     只有文件级"）。加 ONLY_ANNOTATED 会让文件里一个函数都不处理。
         #
-        # ── 为什么恢复：区分「要结果」与「要逻辑」────────────────────
+        #   nc_guard_boot / nc_guard_key —— 注解模式（_vmp_annotated=1）
+        #     它们混了不该 VMP 的函数：boot.c 有 .text 明文 stub
+        #     （ncguard_unlock 等，必须在 .ncxh 解密前就能跑），
+        #     key.c 有 ncg_apk_first_cert_der（1060B 重型 APK I/O）。
+        #     全量开会把那些也虚拟化 → 自锁 或 体积暴涨。
         #
-        #   攻击者要「结果」（k_stub/master/.ncx 明文）→ 执行一遍就有，
-        #   VMP 无效。这一半的判断仍然成立。
+        # ⚠️ 注解路径【不需要】AMICE_VM_VIRTUALIZE 就能把 pass 拉起来
+        #    （amice-macro 的 overlay_annotations），但前提是 -fpass-plugin
+        #    挂着。这里的 if 保证只在设了 AMICE_BUNDLE 时才走 VMP 分支。
         #
-        #   但攻击者要「逻辑」时 VMP 有效，而本轮实测证实它确实在要逻辑：
-        #   它解不开 .ncx，正是因为**读了 .ncxh 明文里的解锁器**，
-        #   把 `ncg_stub_descramble` 的 16 次 XOR 循环误当成 .ncx 解密
-        #   → 算法判断错 → 停在门口。
-        #
-        #   换句话说：**它能走到门口，靠的是读 .ncxh 明文。**
-        #   那一层此前完全没有 VMP（nc_guard_boot.c 不在清单里）。
-        #
-        # ── 本次改动 ────────────────────────────────────────────────
-        #   ① nc_guard_crypto.c / nc_guard_xor.c 恢复整文件 VMP（13+1 个函数）
-        #   ② nc_guard_boot.c **仍不开整文件**（25+ 个无关函数，含重型 I/O），
-        #      改为在 C 侧用 NC_VMP_FUNC 宏逐函数标注 .ncxh 的 5 个关键函数：
-        #         ncg_head_unlock        ← 解 .ncx 主流程（最关键）
-        #         ncg_rc4                ← RC4 实现
-        #         ncg_resolve_self       ← dladdr 取基址
-        #         ncg_find_section       ← ELF 段查找
-        #         ncg_apk_path_fault     ← APK 路径污染
-        #
-        # ── 2026-12-05 实测结论（三类文件必须用不同 VMP 模式）──────────
-        #
-        # 需求来源：解锁链 .ncxh 里只有 RC4 加密、没有 VM 化。查下来分两层：
-        #
-        # 第一层（已修）：boot.c 原本走 else 分支 = 普通编译，插件都没挂。
-        #   annotate("+vm_virtualize") 是【注解驱动】的 —— 它自己就能把 pass
-        #   拉起来（amice-macro 的 overlay_annotations 路径），不依赖
-        #   AMICE_VM_VIRTUALIZE。但前提是 -fpass-plugin 挂着。
-        #   所以只要文件里真的挂插件、函数带注解，就会被处理。
-        #
-        # 第二层（技术上限，改不动）：
-        #   真挂上插件后，9 个里只有 3 个被虚拟化成功
-        #   （ncg_apk_path_fault / ncg_verify_seg_mac / ncg_decrypt_one_seg，
-        #    它们是 124/128/120B 的小函数，重定位指向 .ncr = 真 VM 壳）。
-        #   其余 6 个被 Amice 跳过，日志原文：
-        #     "VM x-register budget exceeded: x0..x31 are available"（5 个）
-        #     "undef/poison values must be frozen"（1 个）
-        #   VM 只有 32 个通用寄存器，RC4 的 S 盒 / ELF 解析 / 解段主流程
-        #   局部变量太多压不进去。改开关无用，详见 docs/VMP覆盖清单.md。
-        #
-        # ⚠️⚠️ 三类文件的模式【不能统一】，这是第二版踩过的回归：
-        #   · nc_guard_crypto.c / nc_guard_xor.c —— 文件级全量 VMP
-        #     源码里【没有】annotate（见 xor.c 头注释："VMP 与 annotate 互斥，
-        #     只有文件级"）。若给它们加 AMICE_VM_ONLY_ANNOTATED=1，
-        #     文件里一个函数都不会被虚拟化 → VM 段从 138624B 掉到 0。
-        #     （2026-12-05 实测踩过：v0.9.73 首版 crypto.o 丢掉了 VMP）
-        #   · nc_guard_boot.c —— 注解模式
-        #     它混了 .text 明文 stub（ncguard_unlock 等）与 .ncxh 解锁器。
-        #     必须只虚拟化带注解的 9 个，否则明文 stub 也被虚拟化 →
-        #     在 .ncxh 尚未解密时执行密文 = "用密文解密文"（踩过两次）。
+        # ⚠️ 当前覆盖率（实测 run 47714756156）：
+        #      crypto 12/12 · key 18/20 · xor 1/1 · boot 0/9
+        #    boot.c 那 9 个是 Amice 的技术上限（VM 只有 x0..x31，
+        #    RC4 的 S 盒 / ELF 解析压不进去），不是配置错误，别改开关。
+        #    它们不含秘密（只是流程），不要为它们重构。
         case "$f" in
             nc_guard_xor|nc_guard_crypto) _vmp=1; _vmp_annotated=0 ;;
             nc_guard_boot)                _vmp=1; _vmp_annotated=1 ;;

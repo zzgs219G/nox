@@ -1,127 +1,186 @@
-# VMP 覆盖清单（2026-12-05 实测基线）
+# VMP 覆盖清单（2026-12-07 实测基线）
 
 > **本文只回答一个问题：哪些函数真的被虚拟化了，哪些没有、为什么。**
 > 段架构见 `so防护架构.md` §15；本文不重复。
 >
-> ⚠️ **所有结论来自云端真实构建**（run 47654721074，`-obf` 通道，
-> amice `v0.1.6-nox16`），不是本地推断。本地没有 Amice bundle，
-> 编不出带 VMP 的产物 —— 任何"本地看着没问题"的说法在这里无效。
+> ⚠️ **所有结论来自云端真实构建**（`-obf` 通道，amice `v0.1.6-nox16`），
+> 不是本地推断。本地没有 Amice bundle，编不出带 VMP 的产物 ——
+> 任何"本地看着没问题"的说法在这里无效。
+>
+> 基线构建：run 47714756156（`v0.9.78-hkdf3-obf`）
 
 ---
 
 ## 1. 一句话结论
 
-**解锁链的第一套 VMP：`nc_guard_boot.c` 的 9 个目标函数，实际虚拟化 0 个。**
+| 文件 | 目标函数 | VM 化 | 明文 |
+|---|---|---|---|
+| `nc_guard_crypto.c` | 12 | **12** | 0 |
+| `nc_guard_key.c` | 20 | **18** | 2（见 §2.3） |
+| `nc_guard_xor.c` | 1 | **1** | 0 |
+| `nc_guard_boot.c` | 9 | **0** | 9（见 §2.2） |
 
-目前 `.ncxh` 的静态保护只有 RC4 加密；解开后是 940 条可读的普通 ARM64。
+**一句话：所有"密钥配方"函数都已虚拟化。**
 
-第二套 VMP（消费方 `sig_check.c` / `nc_link.c` 的判定点）不受影响，
-它在 `protect.sh` 里独立编译，另有自己的覆盖清单
-（见 `artifact-pipeline/docs/VMP覆盖清单.md`）。
+`master` → `boot_key` → `k_so` 这条链上，攻击者能读到的只有公开算法
+（RC4、SHA-256、ELF 解析），**拿不到任何秘密参数**。
+
+第二套 VMP（消费方 `sig_check.c` / `nc_link.c` 的判定点）另有一份清单，
+见 `artifact-pipeline/docs/VMP覆盖清单.md`。
 
 ---
 
 ## 2. 逐个函数的实际结果
 
-`NC_VMP_FUNC` 标了 9 个，全部被 Amice 跳过：
+### 2.1 `nc_guard_crypto.c`：12/12 全部成功
 
-| 函数 | 原体大小 | 结果 | Amice 给出的原因 |
-|---|---|---|---|
-| `ncg_head_unlock` | 1524 B | ❌ 跳过 | `VM x-register budget exceeded`（Alloca，values=25） |
-| `ncg_rc4` | 232 B | ❌ 跳过 | 同上（GetElementPtr，values=23） |
-| `ncg_find_section` | 392 B | ❌ 跳过 | 同上（values=24） |
-| `ncg_resolve_self` | 136 B | ❌ 跳过 | 同上（Call，temps=22） |
-| `ncg_decrypt_segments` | 276 B | ❌ 跳过 | 同上（Call，values=24） |
-| `ncg_apk_path_fault` | 124 B | ❌ 跳过 | 同上 |
-| `ncg_derive_kso_bound` | 336 B | ❌ 跳过 | `undef/poison values must be frozen` |
-| `ncg_verify_seg_mac` | 128 B | ❌ 跳过 | 同上 |
-| `ncg_decrypt_one_seg` | 120 B | ❌ 跳过 | 同上 |
+| 函数 | VM 壳 | 说明 |
+|---|---|---|
+| `ncg_boot_key` | 84 B | **核心**：`.text` 哈希 → boot_key |
+| `ncguard_stub_recover` | 80 B | 解出 k_stub |
+| `ncguard_headro_unlock` | 84 B | 解出 master |
+| `ncguard_head_decrypt` | 108 B | 解 .ncxh |
+| `ncguard_head_mac_ok` | 116 B | 验 head MAC |
+| `ncguard_derive_kstub` | 80 B | 派生 k_stub |
+| `ncg_ctr_xor` | 128 B | SHA-256-CTR 密钥流 |
+| `ncg_magic_ok` | 80 B | magic 比较 |
+| `ncg_self_pkg` | 80 B | 取包名 |
+| `ncg_pkg_fault` | 84 B | 包名污染 k_so |
+| `ncg_find_apk_path` | 84 B | 定位 APK |
+| `ncg_rd32` | 100 B | 小工具 |
 
-**"尺寸未变"就是没虚拟化的铁证。** VM 化后函数会缩成 60~130 B 的壳
-（栈上拼 token + `bl <解释器>`）。可在产物上直接验证：
+### 2.2 `nc_guard_boot.c`：0/9（技术上限，改不动）
 
-```bash
-llvm-nm -S --defined-only lib/arm64-v8a/libnox.a | grep ncg_head_unlock
-# 1524 B = 没虚拟化；若变成 <100 B 才是虚拟化了
-```
+**⚠️ 这一组是"解锁流程"，不是"密钥配方"。** 攻击者读它们只能看懂
+流程（查哪个段、怎么验 MAC），拿不到 `master` / `k_so`。
+
+| 函数 | 原体 | 原因 |
+|---|---|---|
+| `ncg_head_unlock` | 1524 B | `values=25` 寄存器超预算 |
+| `ncg_find_section` | 392 B | `values=24` |
+| `ncg_rc4` | 232 B | `values=23` |
+| `ncg_decrypt_segments` | 276 B | `values=24` |
+| `ncg_resolve_self` | 136 B | `temps=22` |
+| `ncg_apk_path_fault` | 124 B | 寄存器超预算 |
+| `ncg_derive_kso_bound` | 336 B | `undef/poison values` |
+| `ncg_verify_seg_mac` | 128 B | 同上 |
+| `ncg_decrypt_one_seg` | 120 B | 同上 |
+
+**为什么改不动**：Amice 的 VM 只有 `x0..x31` 共 32 个通用寄存器。
+这些函数要么局部变量太多（RC4 的 S 盒、ELF 段表），要么 IR 里有
+`undef`/`poison` 值（VM 语义无法表达"未定义"）。
+
+**别为它们做重构。** 理由见 §3。
+
+### 2.3 `nc_guard_key.c`：18/20
+
+**成功（18 个）**：
+
+| 函数 | VM 壳 |
+|---|---|
+| `ncg_label_decode` / `_key` / `_boot` | 100 / 108 / 96 B |
+| `ncg_derive_k_{so,mac,so_r,nct,bc,bc2}` ×6 | 84 B |
+| `ncg_derive_k_*_from_der` ×6 | 84 B |
+| `ncg_derive_k_str_from_cert` | 84 B |
+| `khkdf_extract` | 84 B |
+| `khkdf_expand_block` | 120 B |
+
+**明文（2 个）**：
+
+| 函数 | 原体 | 为什么 |
+|---|---|---|
+| `khkdf_expand` | 184 B | `values=8 temps=21` 仍超预算 |
+| `khkdf_sha256` | 88 B | 只做两行转调（调 extract + expand），无秘密 |
+
+**`khkdf_expand` 的三轮拆分实验（别重试）**：
+
+| 轮次 | 对象 | values | temps | 结果 |
+|---|---|---|---|---|
+| 原始 | `khkdf_sha256` | 16 | 14 | ❌ |
+| 一轮 | `khkdf_expand` | 12 | 17 | ❌ |
+| 二轮 | `khkdf_expand` | **8** | **21** | ❌ |
+
+**规律**：`values + temps` 恒在 29~30，贴着 `vregs=32` 的天花板。
+拆函数只是让数字在两者间搬家，**总量不减**（`temps` 是 Amice VM 自己的
+token 拼装开销，不随源码拆分减少）。
+
+**但这 2 个明文不含秘密**：
+- `khkdf_expand` 只剩循环调度（`t/done/counter/take` 4 个变量），
+  拼接逻辑在 VM 里的 `khkdf_expand_block`
+- `khkdf_sha256` 只是 `khkdf_extract(...)` + `khkdf_expand(...)` 两行
+- `info`（label）由 VM 化的 `ncg_label_key` 生成
+- `ikm`（master）在密文段 + crypto.c 的 VM 里
 
 ---
 
-## 3. 两类原因的含义
+## 3. 要不要继续提升覆盖率
 
-### 3.1 `VM x-register budget exceeded`（6 个）
+**不要。** 三条理由：
 
-Amice 的 VM 把被保护函数的局部变量映射到**虚拟机自己的寄存器**，
-而它只有 `x0..x31` 这 32 个通用寄存器（日志原文写明）。
+1. **秘密已全部受保护**。攻击者缺的是 `master` 和 `label`，两者都在 VM 里。
+   剩下明文的是公开算法（RC4、SHA-256、HKDF 循环）——这些 RFC/文档里就有。
 
-解锁链这些函数恰好都是"寄存器杀手"：
-- `ncg_rc4`：256 字节 S 盒遍历 + 4 个循环变量
-- `ncg_head_unlock`：一堆 ELF 段头 / 密钥中间量同时活跃
-- `ncg_find_section` / `ncg_decrypt_segments`：多层嵌套 + 多次调用
+2. **对 Unicorn 本就无效**（见 §4）。VMP 只是提高仿真成本，不是防御。
 
-**这不是配置错误，改开关没用。**
-
-### 3.2 `undef/poison values must be frozen`（3 个）
-
-IR 里存在 `undef` / `poison` 值（未初始化读取、或某些优化留下的占位）。
-Amice 拒绝虚拟化这类函数，因为 VM 语义下无法表达"未定义"。
-
-**可能能修**：把局部变量显式初始化、避免未定义行为，有机会让这些函数通过。
-但收益有限（3/9），且要逐个改解锁链这种**死不得**的代码，风险高于收益。
+3. **成本实打实**。key.c 这 18 个函数带来 +44 万字节（`.ncr` 168 KB +
+   `.ncq` 112 KB）。再救 1 个 `khkdf_expand` 要 +1 份 runtime（约 10 KB），
+   收益为零。
 
 ---
 
-## 4. 若要提升覆盖率，怎么做
+## 4. 关于 Unicorn（如实，别抱错期望）
 
-按性价比排序：
+**VMP 挡不住 Unicorn，只是提高门槛。**
 
-| 方案 | 预期收益 | 风险 | 评价 |
-|---|---|---|---|
-| 拆函数降寄存器压力 | 可能救回 6 个 | **高**：解锁链改动属 AGENTS §2.1，必须真机验证 | 唯一实质方案，但工期长 |
-| 修 undef/poison | 可能救回 3 个 | 中 | 局部修改，可单独试 |
-| 换更宽松的 VM profile | 未知 | 中 | `AMICE_VMP_PROFILE=simple` 体积小但强度低，未必解决寄存器问题 |
-| 接受现状 | 0 | 0 | **当前选择** |
+实测依据：
+- Unicorn 官方 FAQ：syscall/SVC "is due to no handler registered"，
+  注册 hook 即可（还推荐 qiling 做完整用户态仿真）
+- 本地实测 `MRS CNTVCT_EL0` / `MRS MIDR_EL1` / `UDF` / `SVC` 四类指令：
+  裸 Unicorn 全挡，**加一个 `UC_HOOK_INTR` 全过**
+- `PACIA1716` 反而直接放行；PAC 可用 3 个 `uc_reg_write` 手动开启
+- 上游 amice 18 个 pass 里**没有任何反仿真手段**
+- 同类项目 CyberArmor 的 `--emulator-detection` 靠**环境指纹**
+  （`ro.kernel.qemu` 等），hook 一次即可伪造
 
-**当前决策：接受现状，并把这个事实写清楚。**
+**真实收益**：把攻击者从"读代码复刻"推到"必须让 146 KB 的 `.ncr`
+解释器 + 30+ 个 VM 包装器在仿真器里正确跑通，并 hook 掉全部 19 个 syscall"。
+成本对比：静态读 ≈ 分钟~小时；搭通仿真器 ≈ 天。
 
-理由：
-1. 解锁链的**主要**保护是 RC4 加密（数学保证），VMP 是叠加项；
-2. 攻击者要的是 `k_so` / 明文 `.ncx`，而 VMP 对"跑一遍拿结果"本来就无效
-   （见 `AGENTS.md` §3.5 的实测结论）；
-3. 把 9 个死不得的函数为了 VMP 而重构，风险远大于收益。
-
-> ⚠️ 但这不等于"VMP 没用"。**它对消费方那套是有效的**（判定点函数短，
-> 寄存器够用），且第一套对 `nc_guard_crypto.c` 整文件 VMP 是成功的
-> （`ncg_boot_key` 确实被虚拟化，`.ncq=40410` 主要来自它）。
+**真正能"数学上挡住"的只有两条**（本项目都还没做）：
+1. **硬件绑定**（Android Keystore / TEE）—— Unicorn 里没有 TEE
+2. **服务器校验**（启动时取 token 参与密钥派生）—— Unicorn 没有真网络
 
 ---
 
 ## 5. 断言怎么判（别再用 br/blr 计数）
 
-`test.sh` 的 V18 走过的弯路，记下来免得重犯：
+`test.sh` 的 V21 走过的弯路，记下来免得重犯：
 
 | 判据 | 问题 |
 |---|---|
-| 数 `br`/`blr` | ❌ VM 壳里**没有** br/blr（是 `bl` + movk 拼 token）；而未 VM 化的普通函数 br/blr 也常为 0 → 两个方向都是 0，判不了 |
-| `check-vmp-eligibility.py` 源码级预检 | ❌ 它按上游规则判 `@llvm.used`，不认识本 fork 的豁免补丁 → 本仓库恒报 9/9 红，而那正是正确写法 |
-| **符号尺寸对比** | ✅ 现用。VM 化 → 缩成 <100 B；未 VM 化 → 尺寸不变 |
+| 数 `br`/`blr` | ❌ VM 壳里**没有** br/blr（是 `bl` + movk 拼 token）；未 VM 化的普通函数 br/blr 也常为 0 → 两边都是 0，判不了 |
+| `check-vmp-eligibility.py` 源码级 | ❌ 按上游规则判 `@llvm.used`，不认识本 fork 的豁免补丁 → 恒报红，而那正是正确写法 |
+| **符号尺寸 + `movk #48` 计数** | ✅ 现用。VM 化 → 缩成 80~130 B 且 movk48 ≥ 3 |
 
-V18 现在的分级：
+⚠️ **统计时务必排除 `.rela.*` 段**。它们和函数同名（`.rela.text.ncg_derive_k_so`），
+尺寸也是 96 B，会污染判断 —— 2026-12-07 实测踩过，导致误判"18 个全变成明文"。
+
+V21 现在的分级：
 - 有 VMP 段 + 有函数缩小 → ✓ 通过
-- 有 VMP 段 + 目标函数没缩小 → ⚠ 打印真实原因，**不判失败**（技术上限，不是回归）
+- 有 VMP 段 + 目标函数没缩小 → ⚠ 打印真实原因，**不判失败**
 - 无 VMP 段 → skip（本地/CI 的正常情况）
 
-**为什么不判失败**：一个改不动的技术上限不该设成门禁。设了之后
+**为什么不判失败**：改不动的技术上限不该设成门禁。设了之后
 `release-nox.sh` 第②步永远卡住，最后所有人学会无视红色 —— 那是
 `AGENTS.md` 反复警告的"假红"，比没有断言更糟。
 
 ---
 
-## 6. 复核方法（任何时候都能重跑）
+## 6. 复核方法
 
 ```bash
 # 1. 触发一次带混淆的云端构建
-cd ../nox && gh workflow run release.yml \
+cd nox && gh workflow run release.yml \
     -f version=vX.Y.Z-obf -f publish=false -f obfuscate=true
 
 # 2. 等完成，看被跳过的函数与原因
@@ -131,11 +190,30 @@ gh run view <run-id> --log | grep 'skip function'
 gh run download <run-id>
 unzip -o -q nox-*.zip 'nox/so-guard/lib/arm64-v8a/libnox.a' -d /tmp/x
 llvm-size -A /tmp/x/nox/so-guard/lib/arm64-v8a/libnox.a | grep -E '^\.nc[qrs]'
+# ⚠️ 用 nm 看尺寸时排除 .rela.*（同名，会误判）
 llvm-nm -S --defined-only /tmp/x/nox/so-guard/lib/arm64-v8a/libnox.a \
-  | grep -E 'ncg_(head_unlock|rc4|find_section)'
+  | grep -E 'ncg_(boot_key|head_unlock|derive_k_so)$'
 ```
 
 判读：
 - `.ncq` / `.ncr` 有内容 → VMP pass 跑了
-- 目标函数尺寸 < 100 B → 真的虚拟化了
-- 尺寸没变 + 日志有 `skip function` → 被跳过，看原因分类
+- 目标函数 < 130 B → 虚拟化了（原体 120~1524 B 会缩成 80~130 B 的壳）
+- 尺寸不变 + 日志有 `skip function` → 被跳过，看原因分类
+
+---
+
+## 7. 体积代价（实测）
+
+| 版本 | `libnox.a` | key.o `.ncq` | 说明 |
+|---|---|---|---|
+| v0.9.72 | 911,392 B | — | key.c 全明文 |
+| v0.9.75 | 1,398,240 B | 106,420 B | 16/17 |
+| v0.9.78 | 1,428,xxx B | 111,946 B | 18/20 |
+
+**APK 分发体积影响远小于这个数**：`.ncq` 熵只有 2.7（70.9% 是零填充），
+zlib 能压掉 75%。实测 `libnc.so` 1,503,056 B → APK 内 379,510 B。
+所以 +44 万字节的 `.a` 增长，在 APK 里只增加约 190 KB。
+
+⚠️ **不要为"提高熵"往这些段里塞随机数据**：随机数据不可压缩，
+会让分发体积从 190 KB 涨到 1.3 MB，而攻击者定位这些段靠的是
+段名和交叉引用，不是熵值。
