@@ -529,33 +529,46 @@ void khkdf_extract(const uint8_t *ikm, size_t ikm_len,
  * ⚠️ info 严禁截断——第一版写了 `if(info_len>32) info_len=32`，
  *    RFC 测试向量因此全错（34104666... vs 3cb25f25...）。 */
 NC_VMP_FUNC
+/* 单块展开：T = HMAC(PRK, Tprev || info || counter)。
+ * 2026-12-07 二次拆分：expand 主体里 values=12 temps=17 仍超寄存器预算，
+ * 把"拼 msg + 一次 HMAC"拆出来，循环体只剩搬运（4 个变量）。
+ * ⚠️ prev==NULL 表示第一块（counter=1），此时不拼 T(i-1) —— 与 RFC 一致。 */
+NC_VMP_FUNC
+static void khkdf_expand_block(const uint8_t prk[32],
+                               const uint8_t *prev,
+                               const uint8_t *info, size_t info_len,
+                               uint8_t counter, uint8_t t_out[32]){
+    uint8_t msg[96];
+    size_t n = 0;
+    if (prev) { memcpy(msg, prev, 32); n = 32; }
+    if (info_len) {
+        size_t cp = info_len;
+        if (cp > sizeof msg - 1) cp = sizeof msg - 1;
+        memcpy(msg + n, info, cp);
+        n += cp;
+    }
+    msg[n++] = counter;
+    khmac_sha256(prk, 32, msg, n, t_out);
+    memset(msg, 0, sizeof msg);
+}
+
 void khkdf_expand(const uint8_t prk[32],
                   const uint8_t *info, size_t info_len,
                   uint8_t *out, size_t out_len){
     uint8_t t[32];
-    uint8_t msg[96];
     size_t done = 0;
     uint8_t counter = 1;
     memset(t, 0, sizeof t);
     while (done < out_len) {
-        size_t n = 0;
-        size_t take;
-        if (counter > 1) { memcpy(msg, t, 32); n = 32; }
-        if (info_len) {
-            size_t cp = info_len;
-            if (cp > sizeof msg - 1) cp = sizeof msg - 1;
-            memcpy(msg + n, info, cp); n += cp;
-        }
-        msg[n++] = counter;
-        khmac_sha256(prk, 32, msg, n, t);
-        take = out_len - done;
+        size_t take = out_len - done;
         if (take > 32) take = 32;
+        khkdf_expand_block(prk, counter > 1 ? t : NULL, info, info_len,
+                           counter, t);
         memcpy(out + done, t, take);
         done += take;
         counter++;
     }
     memset(t, 0, sizeof t);
-    memset(msg, 0, sizeof msg);
 }
 
 void khkdf_sha256(const uint8_t *ikm,size_t ikm_len,
