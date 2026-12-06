@@ -552,6 +552,7 @@ static void khkdf_expand_block(const uint8_t prk[32],
     memset(msg, 0, sizeof msg);
 }
 
+NC_VMP_FUNC
 void khkdf_expand(const uint8_t prk[32],
                   const uint8_t *info, size_t info_len,
                   uint8_t *out, size_t out_len){
