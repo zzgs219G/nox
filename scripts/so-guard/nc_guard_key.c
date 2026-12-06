@@ -500,30 +500,72 @@ void khmac_final(khmac_ctx *ctx,uint8_t out[32]){
  *   okm = T(1)||T(2)||... , T(i)=HMAC(prk, T(i-1)||info||i)
  */
 NC_VMP_FUNC
+/* ── HKDF 拆成两段（2026-12-07）：为让 Amice 能虚拟化 ─────────────
+ *
+ * 拆之前 khkdf_sha256 是一个函数，Amice 报：
+ *   register pressure while lowering Some(Call): values=16 temps=14
+ *   vregs=32 free=0: VM x-register budget exceeded
+ * 原因：6 个入参 + out/out_len + prk/t/msg 三个栈数组 + 5 个循环变量
+ * = 16 个活跃值，VM 的 x0..x31 全被占满。
+ *
+ * 拆法：按 RFC 5869 天然的两步分界
+ *   extract: PRK = HMAC(salt, IKM)          —— 2 个入参 + 1 个出参
+ *   expand : T(i) = HMAC(PRK, T(i-1)||info||i) —— 4 个入参 + 2 个出参
+ * 每半的活跃值都降到个位数，寄存器压力不再是瓶颈。
+ *
+ * ⚠️ 语义必须逐字节不变：这是与 so-section-lock.py 的跨语言契约，
+ *    拆完要跑 test-so-lock.sh 的 T32 对拍（RFC 5869 测试向量）。
+ * ⚠️ 两个子函数也标 NC_VMP_FUNC —— 拆出来就是为了被虚拟化。 */
+
+/* HKDF-Extract：PRK = HMAC-SHA256(salt, IKM)。salt 为空按 RFC 用全零。 */
+NC_VMP_FUNC
+void khkdf_extract(const uint8_t *ikm, size_t ikm_len,
+                   const uint8_t *salt, size_t salt_len,
+                   uint8_t prk[32]){
+    khmac_sha256(salt, salt_len, ikm, ikm_len, prk);
+}
+
+/* HKDF-Expand：T(i) = HMAC(PRK, T(i-1) || info || i)，拼到 out_len 字节。
+ * ⚠️ info 严禁截断——第一版写了 `if(info_len>32) info_len=32`，
+ *    RFC 测试向量因此全错（34104666... vs 3cb25f25...）。 */
+NC_VMP_FUNC
+void khkdf_expand(const uint8_t prk[32],
+                  const uint8_t *info, size_t info_len,
+                  uint8_t *out, size_t out_len){
+    uint8_t t[32];
+    uint8_t msg[96];
+    size_t done = 0;
+    uint8_t counter = 1;
+    memset(t, 0, sizeof t);
+    while (done < out_len) {
+        size_t n = 0;
+        size_t take;
+        if (counter > 1) { memcpy(msg, t, 32); n = 32; }
+        if (info_len) {
+            size_t cp = info_len;
+            if (cp > sizeof msg - 1) cp = sizeof msg - 1;
+            memcpy(msg + n, info, cp); n += cp;
+        }
+        msg[n++] = counter;
+        khmac_sha256(prk, 32, msg, n, t);
+        take = out_len - done;
+        if (take > 32) take = 32;
+        memcpy(out + done, t, take);
+        done += take;
+        counter++;
+    }
+    memset(t, 0, sizeof t);
+    memset(msg, 0, sizeof msg);
+}
+
 void khkdf_sha256(const uint8_t *ikm,size_t ikm_len,
                   const uint8_t *salt,size_t salt_len,
                   const uint8_t *info,size_t info_len,
                   uint8_t *out,size_t out_len){
-    /* RFC 5869 expand：T(i) = HMAC(prk, T(i-1) || info || i)。
-     * ⚠️ info 严禁截断——我第一版写了 `if(info_len>32) info_len=32`，
-     * RFC 测试向量因此全错（34104666... vs 3cb25f25...）。info 极短
-     * （label+pkg < 64B）但语义上必须完整传入。 */
-    uint8_t prk[32],t[32]; size_t done=0; uint8_t counter=1;
-    uint8_t msg[96]; size_t msglen;
-    khmac_sha256(salt,salt_len,ikm,ikm_len,prk);
-    memset(t,0,sizeof t);
-    while(done<out_len){
-        size_t n=0;
-        if(counter>1){ memcpy(msg,t,32); n=32; }
-        if(info_len){ size_t cp=info_len; if(cp>sizeof msg-1) cp=sizeof msg-1;
-                      memcpy(msg+n,info,cp); n+=cp; }
-        msg[n++]=counter;
-        msglen=n;
-        khmac_sha256(prk,32,msg,msglen,t);
-        { size_t take=out_len-done; if(take>32)take=32; memcpy(out+done,t,take); done+=take; }
-        counter++;
-    }
-    memset(prk,0,sizeof prk);
+    uint8_t prk[32];
+    khkdf_extract(ikm, ikm_len, salt, salt_len, prk);
+    khkdf_expand(prk, info, info_len, out, out_len);
+    memset(prk, 0, sizeof prk);
 }
 
 /* ── APK 第一签名者证书 DER 的定点读 ─────────────────────────────
