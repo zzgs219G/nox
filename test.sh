@@ -1837,9 +1837,13 @@ else
         || _mk_bad="$_mk_bad xor/crypto未进VMP清单"
     echo "$_mk_code" | grep -qE 'nc_guard_boot\)[[:space:]]*_vmp=1' \
         || _mk_bad="$_mk_bad boot未进VMP清单"
-    # ② 只有 boot 标 annotated=1
+    echo "$_mk_code" | grep -qE 'nc_guard_key\)[[:space:]]*_vmp=1' \
+        || _mk_bad="$_mk_bad key未进VMP清单"
+    # ② boot / key 必须标 annotated=1（它们混了不该 VMP 的函数）
     echo "$_mk_code" | grep -qE 'nc_guard_boot\)[[:space:]]*_vmp=1;[[:space:]]*_vmp_annotated=1' \
         || _mk_bad="$_mk_bad boot未标注解模式"
+    echo "$_mk_code" | grep -qE 'nc_guard_key\)[[:space:]]*_vmp=1;[[:space:]]*_vmp_annotated=1' \
+        || _mk_bad="$_mk_bad key未标注解模式"
     echo "$_mk_code" | grep -qE 'nc_guard_xor\|nc_guard_crypto\)[[:space:]]*_vmp=1;[[:space:]]*_vmp_annotated=0' \
         || _mk_bad="$_mk_bad xor/crypto被误标注解模式(会丢VMP)"
     # ③ 开关本体仍在

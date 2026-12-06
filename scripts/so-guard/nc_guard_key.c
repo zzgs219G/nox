@@ -45,6 +45,28 @@
  *    不再需要任何外部函数。 */
 #include "nc_guard_layout.h"
 
+/* ── NC_VMP_FUNC（2026-12-05）：给密钥派生函数上指令级 VMP ────────────
+ *
+ * 为什么是这一批函数（而不是 boot.c 里那 9 个解锁流程函数）：
+ *   攻击者要解 .ncx，缺的只有 k_so；而 k_so 的**最后一步**——把已经解出来的
+ *   master 变成 k_so / k_mac / k_so_r——正好全在本文件。
+ *   master 在 .ncxhr 密文段 + crypto.c 的 VM 里，拿到它之后本文件是
+ *   唯一的必经之路。把它 VMP 掉，攻击者就不能"读完源码自己复刻一遍"。
+ *
+ * ⚠️ 与 nc_guard_boot.c 里的同名宏各自独立定义，不共享头文件：
+ *    本文件刻意只引 layout.h（零逻辑契约），多引 internal.h 会破坏
+ *    test-so-lock.sh T32 的单独链接（internal.h 引 ncg_wipe，
+ *    而 T32 不链 nc_guard_boot.c）。两份定义必须保持一致。
+ *
+ * ⚠️ 不开 NC_AMICE_ANNOTATE 时宏为空 —— T32 对拍/宿主测试不受影响。
+ * ⚠️ 与 NC_OBF 互斥（同一函数不能既 +flatten 又 +vm_virtualize）。 */
+#if defined(NC_AMICE_ANNOTATE)
+#  define NC_VMP_FUNC \
+     __attribute__((noinline, annotate("+vm_virtualize")))
+#else
+#  define NC_VMP_FUNC
+#endif
+
 /* ⚠️ 2026-11-25：用 ncg_apk_open_ro / ncg_apk_pread / ncg_apk_fsize /
  * ncg_apk_close（内联 svc 的 APK I/O 封装，实现在 nc_guard_paths.c）。
  * 不能用 libc 的 open/pread —— 去签名校验工具 hook 它们，会把锁箱的
@@ -261,6 +283,7 @@ static const uint8_t ncg_label_enc_insn[NCGL_INSN * 2] = {
  * ⚠️ 不返回指针：避免指向内部静态区，也让调用方必须自己管缓冲寿命。
  * ⚠️ noinline 不可省：内联后编译器可能把 enc[] 与 key 一起折叠成常量。 */
 __attribute__((noinline))
+NC_VMP_FUNC
 static void ncg_label_decode(const uint8_t *enc, size_t n, uint8_t key,
                              uint8_t *out) {
     /* 跳读：enc[0], enc[2], enc[4], ... 是真实字节；奇数位是噪声 */
@@ -274,6 +297,7 @@ static void ncg_label_decode(const uint8_t *enc, size_t n, uint8_t key,
  *    恰好产出上述五个基值。改 SALT 或改这里任一字节都会导致 label 错
  *    → k_so 错 → .ncx 解出乱码 → 全链崩（fail-closed，不会静默）。 */
 __attribute__((noinline))
+NC_VMP_FUNC
 static void ncg_label_key(uint8_t out[7]) {
     static const uint8_t salt[16] = NC_BOOT_SALT_INIT;
     /* SALT 索引：0 / 4 / 8 / 12 / 2（前四个每 4 字节取一个，避开相邻字节；
@@ -475,6 +499,7 @@ void khmac_final(khmac_ctx *ctx,uint8_t out[32]){
  *   prk = HMAC(salt, ikm)
  *   okm = T(1)||T(2)||... , T(i)=HMAC(prk, T(i-1)||info||i)
  */
+NC_VMP_FUNC
 void khkdf_sha256(const uint8_t *ikm,size_t ikm_len,
                   const uint8_t *salt,size_t salt_len,
                   const uint8_t *info,size_t info_len,
@@ -699,6 +724,7 @@ int ncg_apk_first_cert_der(const char *apk_path,uint8_t *der,size_t der_cap,size
 
 /* ── 派生 K_so（与 so-section-lock.py 的 derive_app_keys['so'] 一致）──
  * k_so = HKDF-SHA256(ikm=master, salt=SHA256(certDER), info="nc-so-v1"+pkg, 16) */
+NC_VMP_FUNC
 int ncg_derive_k_so(const uint8_t master[32],const uint8_t cert_sha256[32],
                     const char *pkg,uint8_t out[16]){
     if(!master||!cert_sha256||!pkg||!pkg[0]||!out) return -1;
@@ -718,6 +744,7 @@ int ncg_derive_k_so(const uint8_t master[32],const uint8_t cert_sha256[32],
  * head 本体是密文段里的代码，不宜为它引入额外依赖。
  * ⚠️ salt = SHA256(certDER)，不是 certDER 本身——必须与 Python 侧
  *    apk_first_signer_cert_sha256() 逐字节一致。 */
+NC_VMP_FUNC
 int ncg_derive_k_so_from_der(const uint8_t master[32],
                              const uint8_t *cert_der,size_t der_len,
                              const char *pkg,uint8_t out[16]){
@@ -734,6 +761,7 @@ int ncg_derive_k_so_from_der(const uint8_t master[32],
 
 /* mac 域同上（label "nc-so-mac-v1"）。与 so 域必须硬分隔：
  * 复用同一把钥匙 = 知道 RC4 密钥即可伪造 MAC，完整性校验形同虚设。 */
+NC_VMP_FUNC
 int ncg_derive_k_mac_from_der(const uint8_t master[32],
                               const uint8_t *cert_der,size_t der_len,
                               const char *pkg,uint8_t out[16]){
@@ -752,6 +780,7 @@ int ncg_derive_k_mac_from_der(const uint8_t master[32],
  * k_mac = HKDF-SHA256(ikm=master, salt=SHA256(certDER), info="nc-so-mac-v1"+pkg, 16)
  * 2026-12 完整性校验专用：只参与 .ncx 密文的 HMAC 计算，绝不与 so 域复用
  * 同一把钥匙（复用 = 知道 RC4 密钥即可伪造 MAC，校验形同虚设）。 */
+NC_VMP_FUNC
 int ncg_derive_k_mac(const uint8_t master[32],const uint8_t cert_sha256[32],
                      const char *pkg,uint8_t out[16]){
     if(!master||!cert_sha256||!pkg||!pkg[0]||!out) return -1;
@@ -774,6 +803,7 @@ int ncg_derive_k_mac(const uint8_t master[32],const uint8_t cert_sha256[32],
  *
  * ⚠️ 与 k_so / k_mac / k_stub 必须全部不同。改 label 必须同步 Python 侧
  *    derive_app_keys()（T20 跨语言对拍会抓不一致）。 */
+NC_VMP_FUNC
 int ncg_derive_k_so_r(const uint8_t master[32],const uint8_t cert_sha256[32],
                       const char *pkg,uint8_t out[16]){
     if(!master||!cert_sha256||!pkg||!pkg[0]||!out) return -1;
@@ -804,6 +834,7 @@ int ncg_derive_k_so_r(const uint8_t master[32],const uint8_t cert_sha256[32],
  * 攻击面影响：拿到 k_so 的攻击者本来就能解 .ncx（业务代码），
  * 字符串只是同一份资产的另一部分，不额外泄露。
  */
+NC_VMP_FUNC
 int ncg_derive_k_str_from_cert(const uint8_t master[32],
                                const uint8_t cert_sha256[32],
                                const char *pkg, uint8_t out[16]) {
@@ -811,6 +842,7 @@ int ncg_derive_k_str_from_cert(const uint8_t master[32],
 }
 
 
+NC_VMP_FUNC
 int ncg_derive_k_so_r_from_der(const uint8_t master[32],
                                const uint8_t *cert_der,size_t der_len,
                                const char *pkg,uint8_t out[16]){
@@ -847,6 +879,7 @@ int ncg_derive_k_so_r_from_der(const uint8_t master[32],
  *
  * ⚠️ label 必须与 so-section-lock.py 的 derive_app_keys() 的
  *    ('nc-insn-v1', 'insn') 逐字节一致。 */
+NC_VMP_FUNC
 int ncg_derive_k_nct(const uint8_t master[32],const uint8_t cert_sha256[32],
                      const char *pkg,uint8_t out[16]){
     if(!master||!cert_sha256||!pkg||!pkg[0]||!out) return -1;
@@ -867,6 +900,7 @@ int ncg_derive_k_nct(const uint8_t master[32],const uint8_t cert_sha256[32],
  * ⚠️ 为什么不复用 k_nct：RC4 是流密码，两段共用 keystream = two-time-pad
  *    误用（本项目 2026-10-28 在 .ncx/.ncxr 上踩过：C_a[i]^C_b[i] == P_a[i]^P_b[i]）。
  */
+NC_VMP_FUNC
 int ncg_derive_k_bc(const uint8_t master[32],const uint8_t cert_sha256[32],
                     const char *pkg,uint8_t out[16]){
     if(!master||!cert_sha256||!pkg||!pkg[0]||!out) return -1;
@@ -879,6 +913,7 @@ int ncg_derive_k_bc(const uint8_t master[32],const uint8_t cert_sha256[32],
     return 0;
 }
 
+NC_VMP_FUNC
 int ncg_derive_k_bc_from_der(const uint8_t master[32],
                              const uint8_t *cert_der,size_t der_len,
                              const char *pkg,uint8_t out[16]){
@@ -897,6 +932,7 @@ int ncg_derive_k_bc_from_der(const uint8_t master[32],
  * k_bc2 = HKDF-SHA256(..., info="nc-dex-v1"+pkg, 16)
  * 与 derive_app_keys()['dex'] 逐字节一致。
  * ⚠️ 与 k_bc（.ncq，第一套）必须不同：两套链接进同一个 so。 */
+NC_VMP_FUNC
 int ncg_derive_k_bc2(const uint8_t master[32],const uint8_t cert_sha256[32],
                      const char *pkg,uint8_t out[16]){
     if(!master||!cert_sha256||!pkg||!pkg[0]||!out) return -1;
@@ -909,6 +945,7 @@ int ncg_derive_k_bc2(const uint8_t master[32],const uint8_t cert_sha256[32],
     return 0;
 }
 
+NC_VMP_FUNC
 int ncg_derive_k_bc2_from_der(const uint8_t master[32],
                               const uint8_t *cert_der,size_t der_len,
                               const char *pkg,uint8_t out[16]){
@@ -924,6 +961,7 @@ int ncg_derive_k_bc2_from_der(const uint8_t master[32],
 }
 
 /* 便捷版：吃 certDER。存在的理由与 ncg_derive_k_so_r_from_der 相同。 */
+NC_VMP_FUNC
 int ncg_derive_k_nct_from_der(const uint8_t master[32],
                               const uint8_t *cert_der,size_t der_len,
                               const char *pkg,uint8_t out[16]){
@@ -955,6 +993,7 @@ int ncg_derive_k_nct_from_der(const uint8_t master[32],
  *
  * out 需要至少 10 字节；返回写入长度（不含 NUL）。
  * ⚠️ 调用方用完应擦除缓冲（含密钥材料的派生输入）。 */
+NC_VMP_FUNC
 size_t ncg_label_boot(uint8_t *out, size_t cap) {
     if (!out || cap < NCGL_BOOT) return 0;
     uint8_t lk[7];

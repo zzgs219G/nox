@@ -189,6 +189,12 @@ for abi in arm64-v8a armeabi-v7a; do
         case "$f" in
             nc_guard_xor|nc_guard_crypto) _vmp=1; _vmp_annotated=0 ;;
             nc_guard_boot)                _vmp=1; _vmp_annotated=1 ;;
+            # nc_guard_key.c（2026-12-05）：密钥派生最后一步。
+            # 走注解模式（17 个函数逐个标了 NC_VMP_FUNC）——不能用文件级全量：
+            # 本文件还有 ncg_apk_first_cert_der（1060B，重型 APK I/O + 解析）
+            # 和 ksha/khmac 那套标准算法，全量会把它们也塞进 VM，
+            # 体积暴涨且大概率因寄存器压力失败。只保护"配方"那 17 个。
+            nc_guard_key)                 _vmp=1; _vmp_annotated=1 ;;
             *)                            _vmp=0; _vmp_annotated=0 ;;
         esac
         if [[ "$_vmp" == "1" && -n "${AMICE_BUNDLE:-}" ]]; then
