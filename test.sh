@@ -1760,21 +1760,41 @@ fi
 # ⚠️ 必须用 l2.so（走过 --lock-head 的产物，.ncxh 在这里），
 #    不能用 l1.so（只锁了 .ncx，没有 .ncxh）—— 用错文件会报"解密失败"
 #    而不是"未 VMP 化"，误导排查方向。
+#
+# ── V18b 的判据分三种，不能混（2026-12-05 补）──────────────────────
+#   A. 产物【没有】.ncr/.ncq/.ncs  → 这一轮根本不是用 Amice 编的
+#      （本地/CI 的 Ubuntu runner 都是这种）。无从判定，**必须 skip**。
+#      ⚠️ 若此时报红就是假红 —— 本地永远红，换版脚本第一步就卡死，
+#         最后所有人学会无视红色，真问题反而漏掉（AGENTS 明令禁止）。
+#   B. 有 VMP 段但 .ncxh 是明文 → 真实失效，报红。
+#   C. 有 VMP 段且 .ncxh 有 VM 形态 → 通过。
+_VMP_SEGS=""
 _VMP_TARGET=""
 for _c in "$W/l2.so" "$W/v7l2.so"; do
     [ -f "$_c" ] && { _VMP_TARGET="$_c"; break; }
 done
+if [ -n "$_VMP_TARGET" ]; then
+    _RE_TOOL=$(command -v llvm-readelf || true)
+    [ -n "$_RE_TOOL" ] || _RE_TOOL=$(command -v readelf || true)
+    if [ -n "$_RE_TOOL" ]; then
+        _VMP_SEGS=$("$_RE_TOOL" -SW "$_VMP_TARGET" 2>/dev/null \
+                    | grep -oE '\.nc[qr]s?[[:space:]]' | tr -d '[:space:]' | sort -u | tr '\n' ' ')
+    fi
+fi
+
 if [ -z "$_VMP_TARGET" ]; then
     skip "V18b 找不到锁箱产物（l2.so 不存在），跳过"
 elif [ ! -f "$GUARD_DIR/check-vmp.py" ]; then
     skip "V18b 无 check-vmp.py，跳过"
+elif [ -z "$_VMP_SEGS" ]; then
+    skip "V18b 该产物未用 Amice 编译（无 .ncr/.ncq/.ncs），无从判定"
+    echo "     → 本地/CI 都属这种：V18a 是这里的防线，V18b 只在云端出包时生效" >&2
 elif python3 "$GUARD_DIR/check-vmp.py" "$_VMP_TARGET" >"$W/vmp.out" 2>&1; then
     ok "V18b .ncxh 解锁链已 VM 化（检测到间接跳转特征）"
 else
     if grep -q '^SKIP:' "$W/vmp.out"; then
-        skip "V18b 该产物无 .ncxh 段（未锁箱样本），不适用"
-        echo "     → 真包产物此项必须为 ✓；若为 ⚠ 说明断言没接到产物上" >&2
-        echo "     → 本地无 Amice bundle 时也会走这里：V18a 是本地主防线" >&2
+        skip "V18b check-vmp.py 判定不适用（无 .ncxh 段）"
+        echo "     → 有 VMP 段却说没有 .ncxh，本身可疑，检查锁箱步骤" >&2
     else
         bad "V18b 解锁链未被 VMP 化 —— NC_VMP_FUNC 静默失效"
         sed 's/^/     /' "$W/vmp.out" >&2
