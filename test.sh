@@ -1817,30 +1817,45 @@ fi
 # ── V21c 构建脚本的自洽性（本地唯一能查的配置错误）────────────────────
 #
 # 2026-12-05 的真实根因是 make-zip-lib.sh 的 VMP 清单漏了 nc_guard_boot
-# —— 一个 pass 都没跑。那个错误【不需要产物】就能发现：脚本自相矛盾。
-# 这条只查"清单与开关配对"，是 V18 在本地/CI 的补充（那里没有 Amice）。
+# —— 插件都没挂。那个错误【不需要产物】就能发现：脚本自相矛盾。
+#
+# 同一天还踩了第二个错（比第一个更隐蔽）：给三个文件统一加了
+# AMICE_VM_ONLY_ANNOTATED=1，结果 crypto/xor 的 VMP 全丢（它们是文件级全量
+# VMP、源码里没有 annotate）。所以这里【同时】检查模式分配：
+#   boot  → 必须 ONLY_ANNOTATED=1（含 .text 明文 stub，不能全量虚拟化）
+#   crypto/xor → 必须不带 ONLY_ANNOTATED（否则一个函数都不会被虚拟化）
 _MK="$ROOT/scripts/make-zip-lib.sh"
 if [ ! -f "$_MK" ]; then
     skip "V21c 静态库形态无 make-zip-lib.sh"
 else
-    # ⚠️ 必须过滤注释行再 grep。2026-12-05 实测踩过：注释里也写着
-    #    "AMICE_VM_ONLY_ANNOTATED=1"（解释性文字），不过滤的话
-    #    grep 命中注释就判绿 —— 真实编译行被删掉也发现不了（假绿）。
+    # ⚠️ 必须过滤注释行再查。注释里也写着这些变量名（解释性文字），
+    #    不过滤的话 grep 命中注释就判绿 —— 真实编译行被删也发现不了。
     _mk_code=$(grep -vE '^[[:space:]]*#' "$_MK")
     _mk_bad=""
-    echo "$_mk_code" | grep -qE 'nc_guard_xor\|nc_guard_crypto\|nc_guard_boot' \
-        || _mk_bad="$_mk_bad 清单缺nc_guard_boot"
+    # ① 三类文件都得进 _vmp=1
+    echo "$_mk_code" | grep -qE 'nc_guard_xor\|nc_guard_crypto\)[[:space:]]*_vmp=1' \
+        || _mk_bad="$_mk_bad xor/crypto未进VMP清单"
+    echo "$_mk_code" | grep -qE 'nc_guard_boot\)[[:space:]]*_vmp=1' \
+        || _mk_bad="$_mk_bad boot未进VMP清单"
+    # ② 只有 boot 标 annotated=1
+    echo "$_mk_code" | grep -qE 'nc_guard_boot\)[[:space:]]*_vmp=1;[[:space:]]*_vmp_annotated=1' \
+        || _mk_bad="$_mk_bad boot未标注解模式"
+    echo "$_mk_code" | grep -qE 'nc_guard_xor\|nc_guard_crypto\)[[:space:]]*_vmp=1;[[:space:]]*_vmp_annotated=0' \
+        || _mk_bad="$_mk_bad xor/crypto被误标注解模式(会丢VMP)"
+    # ③ 开关本体仍在
     echo "$_mk_code" | grep -q 'AMICE_VM_VIRTUALIZE=true' \
         || _mk_bad="$_mk_bad 缺AMICE_VM_VIRTUALIZE"
     echo "$_mk_code" | grep -q 'AMICE_VM_ONLY_ANNOTATED=1' \
         || _mk_bad="$_mk_bad 缺AMICE_VM_ONLY_ANNOTATED"
+    # ④ 不能再用 $(VAR:+...) 的冒号展开（值为 "0" 时它照样展开 → 回归）
+    echo "$_mk_code" | grep -qE '\$\{_vmp_annotated:' \
+        && _mk_bad="$_mk_bad 用了脆弱的冒号展开(值是0也会展开)"
     if [ -z "$_mk_bad" ]; then
-        ok "V21c make-zip-lib.sh 的 VMP 清单与开关配对正确"
+        ok "V21c make-zip-lib.sh 的 VMP 清单/模式配对正确"
     else
-        bad "V21c make-zip-lib.sh 的 VMP 配置不完整:$_mk_bad"
-        echo "     → 缺清单项 = 那个文件的注解是死代码（VMP pass 不会跑）" >&2
-        echo "     → 缺 ONLY_ANNOTATED = 整文件都虚拟化，含 .text 明文 stub" >&2
-        echo "       → 那会在 .ncxh 尚未解密时执行密文，本项目踩过两次" >&2
+        bad "V21c make-zip-lib.sh 的 VMP 配置有问题:$_mk_bad"
+        echo "     → boot 用注解模式（它含 .text 明文 stub，全量开会自锁）" >&2
+        echo "     → crypto/xor 用文件级全量（源码里没有 annotate）" >&2
     fi
 fi
 

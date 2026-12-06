@@ -156,37 +156,40 @@ for abi in arm64-v8a armeabi-v7a; do
         #         ncg_find_section       ← ELF 段查找
         #         ncg_apk_path_fault     ← APK 路径污染
         #
-        # ⚠️ ②【不能】依赖 "used/retain + fork 豁免补丁"（2026-12-05 实测证伪）：
-        #    used/retain 把函数地址塞进 @llvm.used，Amice 判 non-call address
-        #    use 就静默跳过。本仓库源码里那 9 个函数已去掉这两个属性
-        #    （scripts/check-vmp-eligibility.py 现在 9/9 通过）。
-        #    改这里的清单前先跑它：
-        #      python3 scripts/check-vmp-eligibility.py \
-        #          scripts/so-guard/nc_guard_boot.c ncg_head_unlock ncg_rc4 ...
+        # ── 2026-12-05 实测结论（三类文件必须用不同 VMP 模式）──────────
         #
-        # ── 2026-12-05 修：② 此前【根本没生效】，注释与代码矛盾 ──────────
+        # 需求来源：解锁链 .ncxh 里只有 RC4 加密、没有 VM 化。查下来分两层：
         #
-        # 上面写着"逐函数标注 5 个"，但下面的 case 只给 xor/crypto 置 _vmp=1，
-        # nc_guard_boot.c 走 else 分支 = 纯 `"$CC" -c` 普通编译：
-        #   ① 不装 -fpass-plugin  → pass 不运行
-        #   ② 不设 AMICE_VM_VIRTUALIZE → 连 pass 都不装（见 protect.sh 的同款注释）
-        # 于是宏 NC_VMP_FUNC 展开出的 annotate("+vm_virtualize") 只是往
-        # llvm.global.annotations 表塞了个字符串，函数体一条指令都没虚拟化。
-        # 实测证据（tools/nox.zip 的 libnox.a，llvm-size -A）：
-        #   nc_guard_boot.o  .ncxh=3760B   VM 段(.ncq/.ncr/.ncs) = 0
-        #   nc_guard_crypto.o           .ncq=122525 .ncr=138624  ← 对照组是成功的
+        # 第一层（已修）：boot.c 原本走 else 分支 = 普通编译，插件都没挂。
+        #   annotate("+vm_virtualize") 是【注解驱动】的 —— 它自己就能把 pass
+        #   拉起来（amice-macro 的 overlay_annotations 路径），不依赖
+        #   AMICE_VM_VIRTUALIZE。但前提是 -fpass-plugin 挂着。
+        #   所以只要文件里真的挂插件、函数带注解，就会被处理。
         #
-        # 现在让 boot.c 也走 VMP 分支。**必须同时给两样东西**：
-        #   · AMICE_VM_VIRTUALIZE=true → 装 pass（否则 annotate 无人读）
-        #   · AMICE_VM_ONLY_ANNOTATED=1 → 只虚拟化带注解的函数
-        #     （boot.c 有 25+ 个无关函数含重型 I/O，全量开会体积暴涨 + 启动栈溢出，
-        #      见 protect.sh 的实测数据：白涨 467KB）
-        # ⚠️ 不带 ONLY_ANNOTATED 是【危险】的：boot.c 里 .text 明文 stub
-        #    （ncguard_unlock / ncg_slot_read …）也会被虚拟化，而它们要在
-        #    .ncxh 尚未解密时运行 —— 那正是本项目踩过两次的"用密文解密文"。
+        # 第二层（技术上限，改不动）：
+        #   真挂上插件后，9 个里只有 3 个被虚拟化成功
+        #   （ncg_apk_path_fault / ncg_verify_seg_mac / ncg_decrypt_one_seg，
+        #    它们是 124/128/120B 的小函数，重定位指向 .ncr = 真 VM 壳）。
+        #   其余 6 个被 Amice 跳过，日志原文：
+        #     "VM x-register budget exceeded: x0..x31 are available"（5 个）
+        #     "undef/poison values must be frozen"（1 个）
+        #   VM 只有 32 个通用寄存器，RC4 的 S 盒 / ELF 解析 / 解段主流程
+        #   局部变量太多压不进去。改开关无用，详见 docs/VMP覆盖清单.md。
+        #
+        # ⚠️⚠️ 三类文件的模式【不能统一】，这是第二版踩过的回归：
+        #   · nc_guard_crypto.c / nc_guard_xor.c —— 文件级全量 VMP
+        #     源码里【没有】annotate（见 xor.c 头注释："VMP 与 annotate 互斥，
+        #     只有文件级"）。若给它们加 AMICE_VM_ONLY_ANNOTATED=1，
+        #     文件里一个函数都不会被虚拟化 → VM 段从 138624B 掉到 0。
+        #     （2026-12-05 实测踩过：v0.9.73 首版 crypto.o 丢掉了 VMP）
+        #   · nc_guard_boot.c —— 注解模式
+        #     它混了 .text 明文 stub（ncguard_unlock 等）与 .ncxh 解锁器。
+        #     必须只虚拟化带注解的 9 个，否则明文 stub 也被虚拟化 →
+        #     在 .ncxh 尚未解密时执行密文 = "用密文解密文"（踩过两次）。
         case "$f" in
-            nc_guard_xor|nc_guard_crypto|nc_guard_boot) _vmp=1 ;;
-            *) _vmp=0 ;;
+            nc_guard_xor|nc_guard_crypto) _vmp=1; _vmp_annotated=0 ;;
+            nc_guard_boot)                _vmp=1; _vmp_annotated=1 ;;
+            *)                            _vmp=0; _vmp_annotated=0 ;;
         esac
         if [[ "$_vmp" == "1" && -n "${AMICE_BUNDLE:-}" ]]; then
             # ── VMP profile 选择（2026-11-06）──────────────────────────
@@ -222,14 +225,21 @@ for abi in arm64-v8a armeabi-v7a; do
                 #    执行即 SIGSEGV。amice 生成函数时自动带 EXECINSTR。
                 # ⚠️ 第一套解释器【不能加密】：解 .ncx 的钥匙（k_so）要执行
                 #    .ncr 里的代码（ncg_boot_key 被 VMP），加密即自锁。
-                AMICE_VM_VIRTUALIZE=true AMICE_VM_PROFILE_PATH="$_profdir" \
-                    AMICE_VM_ONLY_ANNOTATED=1 \
+                # ⚠️ 不能用 "${_vmp_annotated:+...}" —— 冒号形式在值为 "0" 时
+                #    仍会展开（"0" 是非空字符串）。必须显式比 "1"，
+                #    否则 crypto/xor 又会被加上 ONLY_ANNOTATED → VMP 全丢。
+                _only_env=()
+                [[ "$_vmp_annotated" == "1" ]] && _only_env=(AMICE_VM_ONLY_ANNOTATED=1)
+                env AMICE_VM_VIRTUALIZE=true AMICE_VM_PROFILE_PATH="$_profdir" \
+                    "${_only_env[@]}" \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
                     "$CC" -c $CFLAGS "$GUARD/$f.c" -o "$_out/$f.o"
             else
-                AMICE_VM_VIRTUALIZE=true \
-                    AMICE_VM_ONLY_ANNOTATED=1 \
+                _only_env=()
+                [[ "$_vmp_annotated" == "1" ]] && _only_env=(AMICE_VM_ONLY_ANNOTATED=1)
+                env AMICE_VM_VIRTUALIZE=true \
+                    "${_only_env[@]}" \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
                     "$CC" -c $CFLAGS "$GUARD/$f.c" -o "$_out/$f.o"
