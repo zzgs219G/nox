@@ -156,15 +156,36 @@ for abi in arm64-v8a armeabi-v7a; do
         #         ncg_find_section       ← ELF 段查找
         #         ncg_apk_path_fault     ← APK 路径污染
         #
-        # ⚠️ ②依赖本 fork 的 @llvm.used 豁免补丁（040ce6c）。
-        #    .ncxh 的函数带 used/retain，上游 Amice 会判 "non-call address
-        #    use" 跳过；本 fork 已豁免，所以能过。
-        #    若换回上游 bundle，这 5 个函数会被静默跳过（构建仍绿）。
+        # ⚠️ ②【不能】依赖 "used/retain + fork 豁免补丁"（2026-12-05 实测证伪）：
+        #    used/retain 把函数地址塞进 @llvm.used，Amice 判 non-call address
+        #    use 就静默跳过。本仓库源码里那 9 个函数已去掉这两个属性
+        #    （scripts/check-vmp-eligibility.py 现在 9/9 通过）。
+        #    改这里的清单前先跑它：
+        #      python3 scripts/check-vmp-eligibility.py \
+        #          scripts/so-guard/nc_guard_boot.c ncg_head_unlock ncg_rc4 ...
         #
-        # ⚠️ ②是 annotate 路径，与 ① 的文件级 AMICE_VM_VIRTUALIZE 互不冲突
-        #    （不同编译单元）。
+        # ── 2026-12-05 修：② 此前【根本没生效】，注释与代码矛盾 ──────────
+        #
+        # 上面写着"逐函数标注 5 个"，但下面的 case 只给 xor/crypto 置 _vmp=1，
+        # nc_guard_boot.c 走 else 分支 = 纯 `"$CC" -c` 普通编译：
+        #   ① 不装 -fpass-plugin  → pass 不运行
+        #   ② 不设 AMICE_VM_VIRTUALIZE → 连 pass 都不装（见 protect.sh 的同款注释）
+        # 于是宏 NC_VMP_FUNC 展开出的 annotate("+vm_virtualize") 只是往
+        # llvm.global.annotations 表塞了个字符串，函数体一条指令都没虚拟化。
+        # 实测证据（tools/nox.zip 的 libnox.a，llvm-size -A）：
+        #   nc_guard_boot.o  .ncxh=3760B   VM 段(.ncq/.ncr/.ncs) = 0
+        #   nc_guard_crypto.o           .ncq=122525 .ncr=138624  ← 对照组是成功的
+        #
+        # 现在让 boot.c 也走 VMP 分支。**必须同时给两样东西**：
+        #   · AMICE_VM_VIRTUALIZE=true → 装 pass（否则 annotate 无人读）
+        #   · AMICE_VM_ONLY_ANNOTATED=1 → 只虚拟化带注解的函数
+        #     （boot.c 有 25+ 个无关函数含重型 I/O，全量开会体积暴涨 + 启动栈溢出，
+        #      见 protect.sh 的实测数据：白涨 467KB）
+        # ⚠️ 不带 ONLY_ANNOTATED 是【危险】的：boot.c 里 .text 明文 stub
+        #    （ncguard_unlock / ncg_slot_read …）也会被虚拟化，而它们要在
+        #    .ncxh 尚未解密时运行 —— 那正是本项目踩过两次的"用密文解密文"。
         case "$f" in
-            nc_guard_xor|nc_guard_crypto) _vmp=1 ;;
+            nc_guard_xor|nc_guard_crypto|nc_guard_boot) _vmp=1 ;;
             *) _vmp=0 ;;
         esac
         if [[ "$_vmp" == "1" && -n "${AMICE_BUNDLE:-}" ]]; then
@@ -202,11 +223,13 @@ for abi in arm64-v8a armeabi-v7a; do
                 # ⚠️ 第一套解释器【不能加密】：解 .ncx 的钥匙（k_so）要执行
                 #    .ncr 里的代码（ncg_boot_key 被 VMP），加密即自锁。
                 AMICE_VM_VIRTUALIZE=true AMICE_VM_PROFILE_PATH="$_profdir" \
+                    AMICE_VM_ONLY_ANNOTATED=1 \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
                     "$CC" -c $CFLAGS "$GUARD/$f.c" -o "$_out/$f.o"
             else
                 AMICE_VM_VIRTUALIZE=true \
+                    AMICE_VM_ONLY_ANNOTATED=1 \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
                     "$CC" -c $CFLAGS "$GUARD/$f.c" -o "$_out/$f.o"

@@ -1722,19 +1722,41 @@ fi
 
 # ── V18 解锁链是否真被 VMP 化（2026-12-05 新增）─────────────────────
 #
-# 问题：nc_guard_boot.c 里 9 个标了 NC_VMP_FUNC 的函数，编译时可能被
-# Amice 以 "non-call address uses" 为由【静默跳过】。跳过时构建全绿、
-# CI 全绿、产物照样跑 —— 只有 .ncxh 里的解锁逻辑从 VM 字节码退化成
-# 明文 ARM64。换 Amice bundle / 改编译选项都可能触发，而此前没有任何
-# 手段能发现（唯一办法是手工解 .ncxh 数指令，太绕）。
+# 这一组有两条断言，覆盖同一件事的两端：
+#   V18a 源码级：9 个 NC_VMP_FUNC 函数满不满足 Amice 的前置条件
+#   V18b 产物级：.ncxh 解开后有没有 VM 形态
 #
-# 判据：解开 .ncxh 后数 br/blr。VM 包装器的特征是大量间接跳转；
-# 未 VM 化的普通函数几乎没有。阈值 3 见 check-vmp.py 的 BR_THRESHOLD。
+# 为什么两条都要：
+#   · 产物级是最终判据，但它需要 Amice bundle 编出的锁箱产物；本地/CI
+#     的 Ubuntu runner 没有 bundle → 只能 SKIP，等于本地永远发现不了。
+#   · 源码级只需要 clang（生成 LLVM IR），**任何环境都能跑**，且能直接
+#     指出"哪个函数、因为什么被跳过"。它是本地唯一的防线。
 #
-# ⚠️ 必须"没锁箱时跳过"而不是"没锁箱时通过"：fixture 样本本来就不带
-#    .ncxh 段，那时跑只会输出 SKIP —— 若把 SKIP 当 ok 计数，等真包
-#    接进来时会掩盖真实失效。故这里显式区分。
+# 真实事故（2026-12-05）：9 个函数全带 used/retain → 地址进 @llvm.used
+# → Amice 判 non-call address use → 全部静默跳过。产物能跑、测试全绿，
+# 只有 .ncxh 是 100% 明文 ARM64 这一点能看出来。源码级断言能在提交前拦住。
 echo "── V18 解锁链 VMP 化验证 ──"
+_VMP_FUNCS="ncg_head_unlock ncg_rc4 ncg_find_section ncg_resolve_self \
+ncg_apk_path_fault ncg_derive_kso_bound ncg_verify_seg_mac \
+ncg_decrypt_one_seg ncg_decrypt_segments"
+if [ "$HAS_SRC" != "1" ]; then
+    skip "V18a 源码级 VMP 预检（静态库形态无 .c）"
+elif [ ! -f "$ROOT/scripts/check-vmp-eligibility.py" ]; then
+    # 分发包里脚本在 scripts/，源码树里也在 scripts/ —— 用 ROOT 相对更稳
+    skip "V18a 缺 check-vmp-eligibility.py"
+else
+    # shellcheck disable=SC2086
+    if python3 "$ROOT/scripts/check-vmp-eligibility.py" \
+            "$GUARD_DIR/nc_guard_boot.c" $_VMP_FUNCS >"$W/vmp_elig.out" 2>&1; then
+        ok "V18a 9 个 NC_VMP_FUNC 全满足 Amice 前置条件（无自身地址引用）"
+    else
+        bad "V18a 有函数会被 Amice 静默跳过"
+        sed 's/^/     /' "$W/vmp_elig.out" | grep -E '✗|\?\?' | head -12 >&2
+        echo "     → 最常见原因：属性里带了 used / retain（地址进 @llvm.used）" >&2
+        echo "     → 或函数体内取了自身地址（dladdr(&self) 之类），移到调用方" >&2
+    fi
+fi
+
 # ⚠️ 必须用 l2.so（走过 --lock-head 的产物，.ncxh 在这里），
 #    不能用 l1.so（只锁了 .ncx，没有 .ncxh）—— 用错文件会报"解密失败"
 #    而不是"未 VMP 化"，误导排查方向。
@@ -1743,20 +1765,22 @@ for _c in "$W/l2.so" "$W/v7l2.so"; do
     [ -f "$_c" ] && { _VMP_TARGET="$_c"; break; }
 done
 if [ -z "$_VMP_TARGET" ]; then
-    skip "V18 找不到锁箱产物（l1.so 不存在），跳过"
+    skip "V18b 找不到锁箱产物（l2.so 不存在），跳过"
 elif [ ! -f "$GUARD_DIR/check-vmp.py" ]; then
-    skip "V18 无 check-vmp.py，跳过"
+    skip "V18b 无 check-vmp.py，跳过"
 elif python3 "$GUARD_DIR/check-vmp.py" "$_VMP_TARGET" >"$W/vmp.out" 2>&1; then
-    ok "V18 .ncxh 解锁链已 VM 化（检测到间接跳转特征）"
+    ok "V18b .ncxh 解锁链已 VM 化（检测到间接跳转特征）"
 else
     if grep -q '^SKIP:' "$W/vmp.out"; then
-        skip "V18 该产物无 .ncxh 段（未锁箱样本），不适用"
+        skip "V18b 该产物无 .ncxh 段（未锁箱样本），不适用"
         echo "     → 真包产物此项必须为 ✓；若为 ⚠ 说明断言没接到产物上" >&2
+        echo "     → 本地无 Amice bundle 时也会走这里：V18a 是本地主防线" >&2
     else
-        bad "V18 解锁链未被 VMP 化 —— NC_VMP_FUNC 静默失效"
+        bad "V18b 解锁链未被 VMP 化 —— NC_VMP_FUNC 静默失效"
         sed 's/^/     /' "$W/vmp.out" >&2
+        echo "     → 先看 V18a 是否也红：源码级前置条件不满足时产物必然不 VM" >&2
         echo "     → 检查构建日志有无: skip function \"ncg_*\": non-call address uses" >&2
-        echo "     → 或 Amice bundle 的 @llvm.used 豁免补丁是否还在" >&2
+        echo "     → 检查 make-zip-lib.sh 的 case 是否把 nc_guard_boot 放进 _vmp=1" >&2
     fi
 fi
 

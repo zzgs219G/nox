@@ -138,14 +138,22 @@ static void ncg_death_notice(int rc) { (void)rc; }
 
 /* ── NC_VMP_FUNC：给 .ncxh 里的解锁器逐函数上 VMP
  *
- * 不开整文件 VMP（本文件 25+ 个函数含重型 I/O，整文件体积暴涨）。
- * 但 .ncxh 里这 5 个是攻击者解开后直接读到的全部内容：
- *   ncg_head_unlock / ncg_rc4 / ncg_resolve_self / ncg_find_section /
- *   ncg_apk_path_fault
+ * 不开整文件 VMP（本文件 25+ 个函数含重型 I/O，整文件体积暴涨），
+ * 改为逐函数注解 + 编译期 `AMICE_VM_ONLY_ANNOTATED=1`
+ * （见 scripts/make-zip-lib.sh 的 VMP 清单 —— 缺那个变量注解就是死代码）。
  *
- * ⚠️ 依赖本 fork 的 @llvm.used 豁免补丁：.ncxh 的函数带 used/retain，
- *    上游 Amice 会判 "non-call address use" 并**静默跳过**（构建仍绿）。
- *    换回上游 bundle 必须跑 check-obf.sh 确认 VM 子段数。
+ * .ncxh 里这 9 个是攻击者解开后直接读到的全部内容：
+ *   ncg_head_unlock / ncg_rc4 / ncg_find_section / ncg_resolve_self /
+ *   ncg_apk_path_fault / ncg_derive_kso_bound / ncg_verify_seg_mac /
+ *   ncg_decrypt_one_seg / ncg_decrypt_segments
+ *
+ * ⚠️⚠️ 标了本宏的函数【绝不能带 used / retain】。2026-12-05 实测：
+ *    used/retain 会把函数地址塞进 `@llvm.used` 表，Amice 的
+ *    has_unsupported_function_uses 判成 "non-call address uses" 并
+ *    **静默跳过**（构建全绿、产物能跑，只是函数体仍是明文 ARM64）。
+ *    当时 9 个函数全中，ninja 一年无人察觉 —— 现由 test.sh 的 V18 兜底。
+ *    必须用 retained 语义的场合（.text 明文 stub、诱饵段）另想办法，
+ *    不要在 VMP 目标上加回来。
  * ⚠️ 与 NC_OBF 互斥（同一函数不能既 +flatten 又 +vm_virtualize）。
  * ⚠️ 不开时宏为空，不用 Amice 的构建路径行为不变。 */
 #if defined(NC_AMICE_ANNOTATE)
@@ -511,7 +519,7 @@ static uint8_t ncg_master[32] = {0};
 
 /* RC4 —— 与 so-section-lock.py 的 rc4() 逐字节同算法 */
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static void ncg_rc4(const uint8_t *key, size_t keylen,
                     const uint8_t *in, uint8_t *out, size_t len) {
     uint8_t S[256];
@@ -615,7 +623,7 @@ static int ncg_page_has_writable_neighbor(const char *so_path, uint64_t addr,
  * `APP_ABI := armeabi-v7a arm64-v8a`，v7a 产物就是 ELF32，缺口等于
  * 32 位设备上加固包必然 SIGILL。复用 ncg_elf_hdr / ncg_elf_shdr。 */
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static int ncg_find_section(const char *so_path, const char *name,
                             ncg_shdr_t *out) {
     int fd = open(so_path, O_RDONLY);
@@ -658,7 +666,7 @@ static int ncg_find_section(const char *so_path, const char *name,
 /* so 路径解析：用 head 本体的地址 dladdr（dladdr 是 libc 的，但本体已在
  * 明文状态才被调用，所以这里用 libc 无妨——约束只针对明文 stub） */
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static int ncg_resolve_self(const void *self_addr, void **base, char *path,
                             size_t pathcap) {
     Dl_info info;
@@ -691,9 +699,7 @@ static int ncg_resolve_self(const void *self_addr, void **base, char *path,
  * 子进程会带 ":remote" / ":push" / ":service" 之类后缀。若不截断，
  * 主进程能通过指纹校验、子进程全部 fail-closed(-12) → 正常功能挂掉。
  * 这里统一截到第一个 ':' 之前，与 AndroidManifest 的 package 对齐。 */
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
 /* ncg_self_pkg 已移到 nc_guard_crypto.c（2026-11-06，VMP 覆盖）*/
-
 
 /* 包名指纹：slot[NC_OFF_PKG_SHA] 的 8 字节 vs 运行期 SHA256(包名)[:8]。
  *
@@ -705,9 +711,7 @@ __attribute__((section(NC_SEC_HEAD), used, retain, noinline))
  * 为什么不解析 AndroidManifest.xml 拿包名：那要跑一个 AXML 二进制解析器
  * （字符串池 + 资源映射），任何边界 bug 都是新的崩溃源。本机制只做
  * "校验"不做"发现"：包名从 /proc 拿，指纹在构建期写进 slot。 */
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
 /* ncg_pkg_fault 已移到 nc_guard_crypto.c（2026-11-06，VMP 覆盖）*/
-
 
 /* ── 反多开：APK 路径白名单
  *
@@ -739,7 +743,7 @@ __attribute__((section(NC_SEC_HEAD), used, retain, noinline))
  *    生成方式见 commit message。
  *    这是【混淆】不是【加密】——如实标注，别高估。 */
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
     /* 扁平存储：所有规则拼在一个数组里，用 (off,len,bad) 索引。
      * 不能用「复合字面量数组」做静态初始化（C 不允许非常量初始化器）。 */
@@ -817,10 +821,7 @@ static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
  *   ② 由 so 自身路径反推：.../lib/<abi>/libnc.so → .../base.apk
  * 与 sig_check.c:find_apk_path() 同思路，但不复用它——那是冻结模块，
  * 且这里在密文段里，必须自包含。 */
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
 /* ncg_find_apk_path 已移到 nc_guard_crypto.c（2026-11-06，VMP 覆盖）*/
-
-
 
 /* 用后即毁交接区 —— 定义已移到 nc_guard_crypto.c（2026-11-06）。
  * ⚠️ 为什么不能定义在本文件：本文件混有 .ncxh（AXR 可执行）段的函数，
@@ -846,7 +847,7 @@ __attribute__((section(NC_SEC_HEAD), used, retain, noinline))
  *
  * 返回 0 成功并把派生结果写进 k_out；-12 = 证书/包名任一不可得（fail-closed）。 */
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static int ncg_derive_kso_bound(const char *so_path,
                                 const uint8_t master[32],
                                 uint8_t *der, size_t *der_len,
@@ -898,7 +899,7 @@ static int ncg_derive_kso_bound(const char *so_path,
  *
  * 返回 0 通过；-11 不通过；-12 密钥派生失败。 */
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static int ncg_verify_seg_mac(const uint8_t master[32],
                               const uint8_t *der, size_t der_len,
                               const char *pkg,
@@ -981,7 +982,7 @@ struct ncg_seg_ctx {
 };
 
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static int ncg_decrypt_one_seg(const void *base,
                                const struct ncg_seg_ctx *cx,
                                uint64_t seg_ord,
@@ -1130,7 +1131,7 @@ static int ncg_decrypt_one_seg(const void *base,
 }
 
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 static int ncg_decrypt_segments(const char *so_path, const void *base,
                                 const uint8_t master[32],
                                 const uint8_t *der, size_t der_len,
@@ -1176,7 +1177,7 @@ static int ncg_decrypt_segments(const char *so_path, const void *base,
 }
 
 NC_VMP_FUNC
-__attribute__((section(NC_SEC_HEAD), used, retain, noinline))
+__attribute__((section(NC_SEC_HEAD), noinline))
 int ncg_head_unlock(const void *self_addr) {
     void *base;
     char so_path[512];
