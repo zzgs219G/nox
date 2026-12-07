@@ -60,22 +60,26 @@
  * 为 NULL，运行期判空跳过 —— 真机（链 -llog）打 logcat，宿主自动降级。 */
 extern int __android_log_print(int prio, const char *tag, const char *fmt, ...)
     __attribute__((weak));
+/* ⚠️⚠️ 2026-12-07：这里【只打错误码，不打中文原因】。
+ *
+ * 原来写的是 8 条中文（"MAC 校验失败(产物被篡改或段表不符)" /
+ * "定位不到自身 APK(抽壳或改包结构?)" / "证书读不出(...换证书重签?)" /
+ * "包名对不上(...双开/虚拟空间?)" …）—— 那等于把检查清单印在 .rodata 里：
+ * 攻击者 strings 一下就知道"抽壳会被拦、重签会被拦、有双开检测、
+ * 有完整性校验"，不用逆向一行代码。
+ *
+ * 为什么不能像其他文案那样加密（LSG / .ncxs）：
+ *   本函数是【解锁失败时的唯一通道】。失败时 master 还没拿到 →
+ *   .ncxs / 密文表都解不开 → 只能用硬编码明文。这是结构性约束。
+ *
+ * 所以改成只给错误码。对照表在 docs/报错速查.md「锁箱 rc 对照」一节，
+ * 排障时查那张表（比读中文多加一步，但攻击者连"有几种失败模式"都猜不到）。
+ *
+ * ⚠️ 改这里的码值必须同步 docs/ 的对照表，否则出问题没人看得懂日志。 */
 static void ncg_death_notice(int rc) {
-    /* rc 细分（2026-11-24）：-12/-13/-14 的修法完全不同，不再混成一类。
-     * -12 定位不到 APK（抽壳/改包结构）/ -13 证书读不出（Signing Block
-     * 被破坏或换证书重签）/ -14 包名对不上（applicationId 改名/双开）。 */
-    const char *why =
-        (rc == 0)   ? "解锁成功" :
-        (rc == -11) ? "MAC 校验失败(产物被篡改或段表不符)" :
-        (rc == -12) ? "定位不到自身 APK(抽壳或改包结构?)" :
-        (rc == -13) ? "证书读不出(Signing Block 被破坏或换证书重签?)" :
-        (rc == -14) ? "包名对不上(applicationId 改名/双开/虚拟空间?)" :
-        (rc == -8 || rc == -10) ? "内存保护操作失败" :
-        (rc == -3)  ? "密钥槽缺失/不完整" :
-        (rc == -9)  ? "内存分配失败" : "其他错误";
     if (__android_log_print)
         __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc",
-                            "【防线0·锁箱】解锁 rc=%d: %s", rc, why);
+                            "nc0 rc=%d", rc);
 }
 #else
 static void ncg_death_notice(int rc) { (void)rc; }
