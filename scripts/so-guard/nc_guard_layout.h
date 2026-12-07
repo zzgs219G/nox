@@ -16,7 +16,32 @@
  */
 #define NC_SEC_CODE      ".ncx"    /* 加密代码段（AXR，可执行）*/
 #define NC_SEC_CONST     ".ncxr"   /* 加密常量表段（AWR，不可执行）*/
-#define NC_SEC_HEAD      ".ncxh"   /* unlock 本体（二级锁箱对象）*/
+/* ⚠️⚠️ 2026-12-07 改名：.ncxh → .xv3n
+ *
+ * 为什么改：攻击者拿到 so 的第一条命令是 `readelf -S | grep nc`，
+ *   `.ncxh` 一看就是"unlock 本体"。而诱饵段的段名本来是随机化的
+ *   （.khk7/.uo35/.w2pk…），只有真段还带着可预测的 nc 前缀 ——
+ *   等于在随机段表里给真段挂了个路标，「无后缀=原件」这个白送的答案
+ *   又回来了。
+ *
+ * 为什么可以改（改之前核实过，不是猜的）：
+ *   运行期【不按名字查这个段】。ncg_head_unlock 的地址是链接期定的
+ *   （.text 里 4 个 bl 直接跳过去），名改成什么都能跑。
+ *   唯一按名查的是自检报告（nc_guard_report.c），它只在 xixin_debug
+ *   哨兵存在时跑、且只为排障显示，找不到会标 "— 段不存在"
+ *   （V12b 断言会因此红，已同步改为接受"段不存在"）。
+ *
+ * 为什么选固定名而不是随机名：
+ *   长度必须与其他段名一致（.ncx=4 / .ncks=5 / .ncxhr=6），且字符集
+ *   要像诱饵（小写字母+数字）。固定名实现简单、产物可复现，
+ *   同风格即可，不需要真随机 —— 随机反而多一条"这名字不是编译产生的"。
+ *
+ * ⚠️ 改这个宏会波及：so-section-lock.py 的 _load_layout_contract（自动抽取）、
+ *    nc_guard_report.c 的段表打印（自动跟随宏）、消费方 protect.sh 的
+ *    26 处字面量（有 sed 抽取，会自动跟）、test.sh 的 V9/V12b/V21（已同步）。
+ *    历史产物无法解锁 —— 但产物本来就是一次性的，换版本必然重打。 */
+#define NC_SEC_HEAD      ".xv3n"   /* unlock 本体（二级锁箱对象）
+                                    * ⚠️ 原名 .ncxh；改名理由见上 */
 #define NC_SEC_HEADRO    ".ncxhr"  /* master 数据段（AWR，32B）*/
 #define NC_SEC_SLOT      ".nck"    /* 一级密钥槽*/
 #define NC_SEC_STUBSLOT  ".ncks"   /* 二级 stub 密钥槽*/

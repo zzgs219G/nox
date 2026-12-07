@@ -34,6 +34,27 @@ if [ -z "$GUARD_DIR" ]; then
     echo "✗ 找不到加密设施目录（试过 scripts/so-guard 与 so-guard）"; exit 1
 fi
 
+# ── 段名从 layout.h 抽取（2026-12-07 NC_SEC_HEAD 改名为 .xv3n）────────
+# ⚠️ 不要在断言里硬编码 .ncxh。改名的目的就是让它不可预测；断言写死
+#    会在改名后静默失效（本该检查的段不存在 → 断言变成恒真/恒假）。
+_SECH=$(sed -n 's/^#define NC_SEC_HEAD[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$GUARD_DIR/nc_guard_layout.h" | head -1)
+_SECD=$(sed -n 's/^#define NC_SEC_CODE[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$GUARD_DIR/nc_guard_layout.h" | head -1)
+_SECR=$(sed -n 's/^#define NC_SEC_CONST[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$GUARD_DIR/nc_guard_layout.h" | head -1)
+_SECHR=$(sed -n 's/^#define NC_SEC_HEADRO[[:space:]]*"\([^"]*\)".*/\1/p' \
+         "$GUARD_DIR/nc_guard_layout.h" | head -1)
+_SECSLOT=$(sed -n 's/^#define NC_SEC_SLOT[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "$GUARD_DIR/nc_guard_layout.h" | head -1)
+_SECSTUB=$(sed -n 's/^#define NC_SEC_STUBSLOT[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "$GUARD_DIR/nc_guard_layout.h" | head -1)
+for _sv in _SECH _SECD _SECR _SECHR _SECSLOT _SECSTUB; do
+    if [ -z "${!_sv}" ]; then
+        echo "✗ 无法从 nc_guard_layout.h 抽取 $_sv" >&2; exit 1
+    fi
+done
+
 APK="${1:-}"
 SAMPLE_C="$ROOT/fixtures/sample.c"
 LOCK="$GUARD_DIR/so-section-lock.py"
@@ -277,7 +298,7 @@ fi
 
 # ── V2 五个段齐全 ──
 echo "── V2 加密段结构 ──"
-for s in .ncx .ncxh .ncxhr .nck .ncks; do
+for s in "$_SECD" "$_SECH" "$_SECHR" "$_SECSLOT" "$_SECSTUB"; do
     if readelf -SW raw.so 2>/dev/null | awk '{print $2}' | grep -qxF "$s"; then
         ok "V2 段 $s 存在"
     else
@@ -568,7 +589,7 @@ if [ -f l2.so ]; then
         fi
         # 锁箱契约不可被破坏：六个段地址必须与清理前一致
         _bad_addr=""
-        for _s in .ncx .ncxh .ncxr .ncxhr .nck .ncks .text; do
+        for _s in "$_SECD" "$_SECH" "$_SECR" "$_SECHR" "$_SECSLOT" "$_SECSTUB" .text; do
             _a=$(readelf -SW l2.so 2>/dev/null | awk -v n="$_s" '$2==n{print $4}')
             _b=$(readelf -SW "$ZA/clean.so" 2>/dev/null | awk -v n="$_s" '$2==n{print $4}')
             [ -n "$_a" ] && [ "$_a" != "$_b" ] && _bad_addr="$_bad_addr $_s"
@@ -625,7 +646,7 @@ V9SRC
         fi
         # 六段必须都还在：清理不能把加密段一起删掉（那是产物级回归）
         _v9miss=""
-        for _s in .ncx .ncxh .ncxhr .nck .ncks; do
+        for _s in "$_SECD" "$_SECH" "$_SECHR" "$_SECSLOT" "$_SECSTUB"; do
             readelf -SW "$N9/v9.so" 2>/dev/null | awk '{print $2}' | grep -qxF "$_s" \
                 || _v9miss="$_v9miss $_s"
         done
@@ -858,14 +879,14 @@ else
         #       报告对 <512B 的段会显示"样本不足"，不参与判定。
         #    ⚠️ 这条曾是真 bug：第一版从【文件】读熵，而解锁后的明文在
         #       【内存】里，导致解锁成功的包把已解密段报成"仍是密文"。
-        if grep -qE '\| `\.ncxh` \|.*✅ 已解密' "$RLOG"; then
-            ok "V12b .ncxh 判定为已解密（熵判据读内存，正确）"
-        elif grep -qE '\| `\.ncxh` \|.*❌ 仍是密文' "$RLOG"; then
-            bad "V12b .ncxh 被误报为密文 —— 报告读的是文件而非内存"
-            grep '`\.ncxh`' "$RLOG" | head -2
+        if grep -qE "\| \`$_SECH\` \|.*✅ 已解密" "$RLOG"; then
+            ok "V12b $_SECH 判定为已解密（熵判据读内存，正确）"
+        elif grep -qE "\| \`$_SECH\` \|.*❌ 仍是密文" "$RLOG"; then
+            bad "V12b $_SECH 被误报为密文 —— 报告读的是文件而非内存"
+            grep "\`$_SECH\`" "$RLOG" | head -2
         else
-            bad "V12b .ncxh 判定缺失"
-            grep '`\.ncxh`' "$RLOG" | head -2
+            bad "V12b $_SECH 判定缺失"
+            grep "\`$_SECH\`" "$RLOG" | head -2
         fi
 
         # ⑥ 段表格式：Markdown 表格要求每行以 `| ` 开头且列数一致。
@@ -1247,7 +1268,7 @@ if [ "$HAS_SRC" = "1" ] && python3 "$ROOT/nox" protect "$_V18D/d.c" --apk "$APK"
     #    改为按【属性特征】数：诱饵 head 与真 .ncxh 同为 AXR，
     #    AXR 段数 - 1（真 .ncxh）- 1（真 .ncx）- 1（真 .ncxr，若在）
     #    = 诱饵 head + 诱饵 code 段数。
-    _v18n=$(python3 - "$_V18D/v18.so" <<'PY'
+    _v18n=$(python3 - "$_V18D/v18.so" "$_SECD" "$_SECH" "$_SECR" <<'PY'
 import struct, sys
 d = open(sys.argv[1], 'rb').read()
 sh = struct.unpack_from('<Q', d, 0x28)[0]
@@ -1262,15 +1283,16 @@ for i in range(en):
     n = d[so + f[0]: d.index(b'\0', so + f[0])].decode('latin1')
     names.append((n, f[2], f[5]))          # (name, flags, size)
 AXR = 0x4      # SHF_EXECINSTR
-real = {'.ncx', '.ncxh', '.ncxr'}
+# 真段名由 shell 传入（不能硬编码 —— 2026-12-07 NC_SEC_HEAD 改名为 .xv3n）
+real = {sys.argv[2], sys.argv[3], sys.argv[4]}
 axr = [(n, sz) for n, fl, sz in names if (fl & AXR) and n not in real]
 # 诱饵 seg 分两类：head（与真 .ncxh 同量级）与 code（与真 .ncx 同量级）。
 # 判据用【与真段的尺寸比】而不是"除以 2" —— 后者假设两类数量相等，
 # 一旦哪天只加 head 不加 code 就会算错（2026-11-28 实测踩过：
 # 除法公式报「3 组」而实际是 2 组，属假绿）。
 real_sz = {n: sz for n, fl, sz in names if n in real}
-h_ref = real_sz.get('.ncxh', 0)
-c_ref = real_sz.get('.ncx', 0)
+h_ref = real_sz.get(sys.argv[3], 0)      # _SECH
+c_ref = real_sz.get(sys.argv[2], 0)      # _SECD
 heads = 0
 for n, sz in axr:
     if h_ref and abs(sz - h_ref) <= h_ref * 0.15:
@@ -1297,7 +1319,7 @@ PY
     #   ① 权限（flags）必须完全一致 —— 不一致等于直接标签
     #   ② 大小必须在真段的 ±10% 内 —— 不成簇，无法按大小排除
     #   ③ 三份大小不能【全部相等】 —— 那是人造痕迹
-    _v18bad=$(python3 - "$_V18D/v18.so" <<'PY'
+    _v18bad=$(python3 - "$_V18D/v18.so" "$_SECD" "$_SECH" "$_SECHR" <<'PY'
 import sys, struct
 d = open(sys.argv[1], 'rb').read()
 sh = struct.unpack_from('<Q', d, 0x28)[0]
@@ -1311,7 +1333,8 @@ so = hdr(si)[4]
 def nm(o):
     n = struct.unpack_from('<I', d, sh + o * es)[0]
     return d[so + n: d.index(b'\0', so + n)].decode()
-want = {'.ncx': None, '.ncxh': None, '.ncxhr': None}
+# 真段名由 shell 传入（不能硬编码 —— 2026-12-07 改名 .xv3n）
+want = {sys.argv[2]: None, sys.argv[3]: None, sys.argv[4]: None}
 got = {}
 for i in range(en):
     name = nm(i)
@@ -1380,7 +1403,7 @@ checked = 0
 #    这里只验「每个诱饵槽的 HMAC 都自洽」，不关心它属于哪一组 ——
 #    配对关系由锁箱器保证，测试只需确认没有自相矛盾的槽存在。
 bait_slots = [n for n in S if n != '.ncks' and len(S[n]) == 112]
-bait_heads = [n for n in S if n not in ('.ncx', '.ncxh', '.ncxr')
+bait_heads = [n for n in S if n not in (_SECD, _SECH, _SECR)
               and len(S[n]) > 512]
 i = 0
 for sn in bait_slots:
