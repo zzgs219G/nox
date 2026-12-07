@@ -263,6 +263,20 @@ jobs:
           fi
           echo "✔ 未含 C 源码（静态库形态正确）"
 
+          # 断言：BUILD_INFO 必须在包内（2026-12-07）
+          # 它是「这个 zip 对应哪个 commit」的唯一答案。曾出现真实缺口：
+          # 云端用 main 实时 HEAD 编译、版本号写 v0.9.80，但仓库里没有该 tag
+          # → 事后补 tag 时 main 可能已变，zip 与 tag 对不上，无法追溯。
+          unzip -p "$Z" nox/BUILD_INFO > /dev/null 2>&1 \
+            || { echo "✗ 包内缺 BUILD_INFO（无法追溯 commit）"; exit 1; }
+          _bsha=$(unzip -p "$Z" nox/BUILD_INFO | sed -n 's/^commit_short: //p')
+          echo "✔ BUILD_INFO 在位（commit $_bsha）"
+          # 与本次构建的 commit 核对（防打包脚本写错）
+          _wsha=$(git rev-parse --short HEAD)
+          [ "${_bsha%% *}" = "$_wsha" ] \
+            || { echo "✗ BUILD_INFO 的 commit($_bsha) 与本工作区($_wsha) 不符"; exit 1; }
+          echo "✔ BUILD_INFO 的 commit 与本次构建一致"
+
           # 断言：.a 必须是真 ARM 机器码，不是空文件/错架构
           T=$(mktemp -d); unzip -q "$Z" -d "$T"
           for abi in arm64-v8a armeabi-v7a; do

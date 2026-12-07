@@ -287,6 +287,38 @@ chmod +x "$STAGE/scripts/check-obf.sh" "$STAGE/scripts/check-vmp-eligibility.py"
 # 消费者（artifact-pipeline 的 ensure_nox）也靠它做版本校验与日志。
 printf '%s\n' "$VER" > "$STAGE/VERSION"
 
+# ── 构建来源记录（2026-12-07）──────────────────────────────────────
+#
+# 为什么需要：VERSION 只写版本号，而版本号是【打包参数】，不是 commit。
+# 于是出现过一个真实的可追溯性缺口：云端用 main 的实时 HEAD 编译，
+# 打包参数写 v0.9.80，但当时仓库里【没有】v0.9.80 这个 tag ——
+# 事后补 tag 时，main 可能已经又变了，zip 与 tag 就对不上，
+# 「这版包到底是哪份代码」无法回答。
+#
+# 现在把 commit 一起写进包内，消费者核对时有据可查：
+#   cat nox/BUILD_INFO    → 版本 / commit / commit 时间 / 是否带混淆
+#
+# ⚠️ 不在 CI 里强制「必须有 tag」：本地打包（开发期）经常没有 tag，
+#    强制会把正常流程卡住。改为【记录事实 + 让消费者侧可以断言】
+#    （release-nox.sh 会核对这里与仓库 tag 的一致性）。
+BUILD_SHA=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
+BUILD_SHA_SHORT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+BUILD_DATE=$(git log -1 --format=%cI 2>/dev/null || echo "unknown")
+BUILD_DIRTY=""
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    BUILD_DIRTY=" (dirty: 有未提交改动)"
+fi
+BUILD_OBF="${AMICE_BUNDLE:+yes}"; BUILD_OBF="${BUILD_OBF:-no}"
+cat > "$STAGE/BUILD_INFO" <<EOF
+version: $VER
+commit: $BUILD_SHA
+commit_short: $BUILD_SHA_SHORT$BUILD_DIRTY
+commit_date: $BUILD_DATE
+obfuscated: $BUILD_OBF
+built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+echo "▶ 构建来源: $BUILD_SHA_SHORT$BUILD_DIRTY (混淆=$BUILD_OBF)"
+
 # 包内快速上手说明
 cat > "$STAGE/QUICKSTART.md" <<'EOF'
 # 三分钟上手（静态库形态）
