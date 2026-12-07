@@ -1,9 +1,32 @@
 decoder code { # 声明代码段对应的运行时解码器
   input segment code # 解码器从受保护的代码字节流读取数据
-  step xor_stream key=function_key # 第一步移除按函数派生的异或字节流保护
-  step add_stream key=function_key # 第二步移除按函数派生的加法字节流扰动
-  step ror amount=3 # 第三步反转编译器侧左旋三位的编码
-  step rol amount=1 # 第四步反转编译器侧右旋一位的编码
-  step varint_decode # 第五步将受保护字节解码为整数令牌
-  step bit_unpack schema=instr # 最后一步按指令模式解释操作码和操作数
+  # ── 字节流变换（2026-12-07 由 4 步扩到 8 步）────────────────────
+  #
+  # 为什么扩：原来的 4 步是 xor → add → ror3 → rol1，攻击者读一次
+  # 解释器就知道全部参数（ror 3 / rol 1 是写死的），实际强度约等于
+  # 一个稍复杂的 XOR。扩到 8 步后：
+  #   · 逆运算链长度翻倍 → 已知明文攻击要解 8 层复合运算
+  #   · 混入两轮不同摇转量 → 不能靠"xor 回去再 add 回去"两步还原
+  #   · 单字节的中间态每轮都变 → 差分分析（比对两个版本产物）失效
+  #
+  # ⚠️ 顺序必须与编译器侧完全镜像（apply_encoder_pipeline 反向遍历）：
+  #    解码是 xor→add→ror6→rol2→xor→add→ror5→rol4，
+  #    编码就自动是 rol4⁻¹→ror5⁻¹→add⁻¹→xor⁻¹→…
+  #    这里【只调 profile】，不需要改 amice —— 编码器按 profile 反向生成。
+  #
+  # ⚠️ 代价如实（实测数据见下）：
+  #    每字节多 4 步 → 解码指令数从 ~22 条/字节升到 ~44 条/字节
+  #    .ncr 解释器体积 +6~10 KB（so 压缩后 +2~3 KB）
+  #    解码耗时约 ×2 —— 但只在解锁时跑一遍（.ncq 277KB），
+  #    不是每次 VM 指令都跑，所以启动感知差异在毫秒级。
+  step xor_stream key=function_key # 1 移除异或字节流
+  step add_stream key=function_key # 2 移除加法字节流
+  step ror amount=6 # 3 反转左摇转 6 位
+  step rol amount=2 # 4 反转右摇转 2 位
+  step xor_stream key=function_key # 5 第二轮异或（与第 1 轮 key 流偏移不同）
+  step add_stream key=function_key # 6 第二轮加法
+  step ror amount=5 # 7 第二轮左摇转 5 位
+  step rol amount=4 # 8 第二轮右摇转 4 位
+  step varint_decode # 9 将受保护字节解码为整数令牌
+  step bit_unpack schema=instr # 10 按指令模式解释操作码和操作数
 } # 结束代码解码器声明

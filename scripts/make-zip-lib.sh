@@ -88,6 +88,23 @@ if [[ -n "${AMICE_BUNDLE:-}" ]]; then
         echo "▶ VMP 构建盐（外部指定）: $AMICE_VM_BUILD_SALT"
     fi
     export AMICE_VM_BUILD_SALT
+
+    # ── descriptor 种子盐（2026-12-07）──────────────────────────────
+    #
+    # 与上面的 BUILD_SALT 作用于不同层，两者必须都有：
+    #   AMICE_VM_BUILD_SALT      → function_key → 字节码「怎么编码」
+    #   AMICE_VM_DESCRIPTOR_SALT → descriptor seed → 解释器「怎么还原」
+    #                              （token 映射 / descriptor 表加密 / 解码 key 流）
+    #
+    # 少了第二个，攻击者仍能用公开 profile + 函数名算出 seed，
+    # 进而解密 descriptor 表、反算 token —— 这是还原字节码的必经环节。
+    if [ -z "${AMICE_VM_DESCRIPTOR_SALT:-}" ]; then
+        AMICE_VM_DESCRIPTOR_SALT="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
+        echo "▶ descriptor 种子盐（本次随机生成）: $AMICE_VM_DESCRIPTOR_SALT"
+    else
+        echo "▶ descriptor 种子盐（外部指定）: $AMICE_VM_DESCRIPTOR_SALT"
+    fi
+    export AMICE_VM_DESCRIPTOR_SALT
     # 打印 pass 的跳过原因（VMP 遇到不支持的函数会静默保留原实现，
     # 没有日志就分不清"混淆生效"和"被跳过"——2026-11-06 实测踩过：
     # ncg_xor_key 的 VMP 指令数反而从 210 降到 15，实际是被跳过+退回原样）
@@ -223,6 +240,7 @@ for abi in arm64-v8a armeabi-v7a; do
                 [[ "$_vmp_annotated" == "1" ]] && _only_env=(AMICE_VM_ONLY_ANNOTATED=1)
                 env AMICE_VM_VIRTUALIZE=true AMICE_VM_PROFILE_PATH="$_profdir" \
                     AMICE_VM_BUILD_SALT="$AMICE_VM_BUILD_SALT" \
+                    AMICE_VM_DESCRIPTOR_SALT="$AMICE_VM_DESCRIPTOR_SALT" \
                     "${_only_env[@]}" \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
@@ -232,6 +250,7 @@ for abi in arm64-v8a armeabi-v7a; do
                 [[ "$_vmp_annotated" == "1" ]] && _only_env=(AMICE_VM_ONLY_ANNOTATED=1)
                 env AMICE_VM_VIRTUALIZE=true \
                     AMICE_VM_BUILD_SALT="$AMICE_VM_BUILD_SALT" \
+                    AMICE_VM_DESCRIPTOR_SALT="$AMICE_VM_DESCRIPTOR_SALT" \
                     "${_only_env[@]}" \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
