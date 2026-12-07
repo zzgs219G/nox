@@ -66,6 +66,28 @@ if [[ -n "${AMICE_BUNDLE:-}" ]]; then
         exit 1
     }
     CFLAGS+=" -DNC_AMICE_ANNOTATE -fpass-plugin=$AMICE_BUNDLE/amice/lib/libamice.so"
+
+    # ── 构建期 VMP 盐（2026-12-07）──────────────────────────────────
+    #
+    # 为什么要：amice 的 function_key 原来只吃【函数自身内容】+ 一个固定
+    # 常量 → 同一份源码每次编译出的 VM 字节码完全相同。两个后果：
+    #   ① 差分攻击：对比 v0.9.79/v0.9.80 两个只差一行的产物，
+    #      差异片段就是那行代码的字节码 → 反复做可建「源码↔字节码」对照表
+    #   ② 离线复现：攻击者本机编同一份源码，得到一模一样的字节码
+    # 加一个每构建随机的盐后，opcode 选择与字节流 key 每次都不同。
+    #
+    # ⚠️ 可复现性取舍：默认每次打包随机取盐 → 同一 commit 重打会得到
+    #    不同字节码。若要复现历史产物，显式传同一个盐：
+    #        AMICE_VM_BUILD_SALT=0x1234... ./scripts/make-zip-lib.sh
+    #    盐值记在 dist/ 的构建日志里（下面会打印），便于日后复现。
+    if [ -z "${AMICE_VM_BUILD_SALT:-}" ]; then
+        AMICE_VM_BUILD_SALT="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
+        echo "▶ VMP 构建盐（本次随机生成）: $AMICE_VM_BUILD_SALT"
+        echo "   ↳ 重打同一 commit 若要复现字节码，传同一个值：AMICE_VM_BUILD_SALT=$AMICE_VM_BUILD_SALT"
+    else
+        echo "▶ VMP 构建盐（外部指定）: $AMICE_VM_BUILD_SALT"
+    fi
+    export AMICE_VM_BUILD_SALT
     # 打印 pass 的跳过原因（VMP 遇到不支持的函数会静默保留原实现，
     # 没有日志就分不清"混淆生效"和"被跳过"——2026-11-06 实测踩过：
     # ncg_xor_key 的 VMP 指令数反而从 210 降到 15，实际是被跳过+退回原样）
@@ -200,6 +222,7 @@ for abi in arm64-v8a armeabi-v7a; do
                 _only_env=()
                 [[ "$_vmp_annotated" == "1" ]] && _only_env=(AMICE_VM_ONLY_ANNOTATED=1)
                 env AMICE_VM_VIRTUALIZE=true AMICE_VM_PROFILE_PATH="$_profdir" \
+                    AMICE_VM_BUILD_SALT="$AMICE_VM_BUILD_SALT" \
                     "${_only_env[@]}" \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
@@ -208,6 +231,7 @@ for abi in arm64-v8a armeabi-v7a; do
                 _only_env=()
                 [[ "$_vmp_annotated" == "1" ]] && _only_env=(AMICE_VM_ONLY_ANNOTATED=1)
                 env AMICE_VM_VIRTUALIZE=true \
+                    AMICE_VM_BUILD_SALT="$AMICE_VM_BUILD_SALT" \
                     "${_only_env[@]}" \
                     AMICE_VM_INSN_SECTION=".ncr" \
                     AMICE_VM_DATA_SECTION=".ncq,.ncs" \
