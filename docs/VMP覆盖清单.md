@@ -74,7 +74,7 @@
 | `ncg_boot_key` | 84 B | **核心**：`.text` 哈希 → boot_key |
 | `ncguard_stub_recover` | 80 B | 解出 k_stub |
 | `ncguard_headro_unlock` | 84 B | 解出 master |
-| `ncguard_head_decrypt` | 108 B | 解 .ncxh |
+| `ncguard_head_decrypt` | 108 B | 解 .xv3n（原名 .ncxh）|
 | `ncguard_head_mac_ok` | 116 B | 验 head MAC |
 | `ncguard_derive_kstub` | 80 B | 派生 k_stub |
 | `ncg_ctr_xor` | 128 B | SHA-256-CTR 密钥流 |

@@ -84,8 +84,10 @@ gh run view <run-id> --log | grep 'skip function'
 llvm-nm -S --defined-only libnox.a | grep -E 'ncg_(boot_key|derive_k_so)$'
 ```
 
-> ⚠️ **别再根据「`.ncxh` 大小没变」推断"VMP 把逻辑抽走了"** ——
-> 版本记录 v0.9.65 里这条推断是错的。`.ncxh` 不变恰恰是因为没虚拟化。
+> ⚠️ **别再根据「`.xv3n` 大小没变」推断"VMP 把逻辑抽走了"** ——
+> 版本记录 v0.9.65 里这条推断是错的。`.xv3n`（原名 `.ncxh`）不变恰恰
+> 是因为**没虚拟化**：VMP 的目标函数在 `nc_guard_crypto.c`/`nc_guard_key.c`，
+> 解锁流程那 9 个函数（`nc_guard_boot.c`）覆盖率仍是 0/9。
 
 ### 0.2 `.ncx` 不是 VMP 段
 
@@ -291,7 +293,7 @@ readelf --dyn-syms libnc.so | grep -c ncg_stub_slot
 # ④ 锁箱三步，检查 .ncks 段还在
 python3 so-section-lock.py ... --section .ncx --from-apk <apk>
 python3 so-section-lock.py ... --lock-head
-readelf -SW libnc.so | grep -E 'ncks|nck|ncxh'
+readelf -SW libnc.so | grep -E 'ncks|nck|xv3n'
 #   期望：三个都在，且 .ncks size 仍 0x70
 
 # ⑤ 真机 selftest==59
@@ -435,7 +437,7 @@ llvm-objdump -d --disassemble-symbols=ncg_boot_key nc_guard_boot.o \
 □ 混淆/VMP 是否真生效 → 看 **VM 子段数**（`readelf -SW <obj>.o | grep -c 'L\.L__'`
   → 14 = VMP 生效 / 0 = 没生效），**不看指令数**（见流程文档 4.3.5）
 □ 锁箱三步（--section / --lock-head / --strip-meta，不能合并传参）
-□ 六个加密段都在（.ncx/.ncxr/.ncxh/.ncxhr/.nck/.ncks）
+□ 六个加密段都在（.ncx/.ncxr/.xv3n/.ncxhr/.nck/.ncks）
 □ .dynsym 只有 JNI_OnLoad（无业务函数名）
 □ .ncx 熵值 > 上限-0.8（真密文）
 □ CRC 自绑定前提（.text 内零重定位）
@@ -686,7 +688,7 @@ unicorn 加载 libnc.so
   → 从 .init_array 拿 constructor 地址（readelf -d，1 秒）
   → 让代码自己跑
   → 在 RC4 入口下钩子
-  → 17 分钟拿到 boot_key 与 .ncxh 明文
+  → 17 分钟拿到 boot_key 与 .xv3n 明文
 ```
 
 **那 14 个 VMP 保护的函数，它一个都没读懂，但全部拿到了输出。**
@@ -736,7 +738,7 @@ VMP 做的事：把函数体从「明文 ARM64」换成「字节码 + bl 解释�
 
 | 防护 | 机制 | 与 VMP 的关系 |
 |---|---|---|
-| 六段锁箱 | `.ncx`/`.ncxr`/`.ncxh`/`.ncxhr`/`.nck`/`.ncks` | 无关 |
+| 六段锁箱 | `.ncx`/`.ncxr`/`.xv3n`/`.ncxhr`/`.nck`/`.ncks` | 无关 |
 | **`.text` CRC 自绑定** | `k_stub ^ fold(crc32(.text))`，改一位全链崩 | 无关 |
 | `NC_OBF` 宏 | `nc_guard_boot.c` 的 3 个函数（flatten/mba/shuffle 等 5 项） | **无关**，走 annotate 路径 |
 | HKDF label 密文化 | `ncg_label_*` 四张表 | 无关 |
@@ -789,10 +791,12 @@ bundle NDK 校验）在下面的 `if` 里，删了分支将来恢复时会漏掉
 |---|---|---|---|---|
 | `.ncx` | `r-x`（AXR）| ✅ | **代码**：业务函数 + VMP 壳（wrapper） | 消费方 |
 | `.ncxr` | `r--`（AWR）| ✅ | 数据：签名表 `SIG_SALT`(16B) + `SIG_HASH_STORED`(32B) **×2 份** | 消费方 |
-| `.ncxh` | `r-x`（AXR）| ✅ | **代码**：解锁器本体 | nox |
+| `.xv3n` | `r-x`（AXR）| ✅ | **代码**：解锁器本体 —— ⚠️ **2026-12-07 由 `.ncxh` 改名** | nox |
 | `.ncxhr` | `rw-`（AWR）| ✅ | 数据：master（32 B）| nox |
 | `.nck` | `r--`（AR）| ✅（T4 二次加密）| 一级密钥槽（96 B）| nox |
 | `.ncks` | `r--`（AR）| ✅（T4 二次加密）| 二级 stub 密钥槽（112 B）| nox |
+| `.ncxs` | `r--`（AR）| ✅（整段 SHA-256-CTR）| 数据：**只放显式标记的敏感字符串**；没人标记时不产生该段 | 消费方 |
+| 诱饵组 ×N | 同真段 | ✅（同算法）| 与真段（`.ncx`/`.xv3n`/`.ncks`/`.ncxhr`）逐项同构的假组，段名随机 | nox（`NCG_BAIT_N`，默认 2）|
 | `.ncr` | `r-x` | ❌ | **代码**：第一套**解释器** | 第一套 |
 | `.ncq` | `r--` | ❌ | 数据：第一套**字节码** | 第一套 |
 | `.ncs` | `rw-` | ❌ | 数据：第一套 descriptor / native 表 | 第一套 |
@@ -815,8 +819,19 @@ bundle NDK 校验）在下面的 `if` 里，删了分支将来恢复时会漏掉
 .nc r  + .nc q  + .nc s   = 第一套（解释器 + 字节码 + 表）
 .nc t  + .nc v  + .nc w   = 第二套（解释器 + 字节码 + 表）
 .nc x  + .nc xr  = 业务代码 + 签名表（不是 VMP 段）
-.nc xh + .nc xhr = 解锁器 + master
+.xv3n + .nc xhr  = 解锁器 + master      ← 2026-12-07 前叫 .ncxh
+.nc xs            = 敏感字符串段（可缺省）
++ N 组随机名段     = 诱饵（与真段同构，默认 2 组）
 ```
+
+**产物里实际有多少段**：`9 段基础 + 2 组诱饵 ×3 = 15 段`（默认配置）。
+诱饵每组占 4 段（`.ncxN`/`.ncxhN`/`.ncksN`/`.ncxhrN`），锁箱后名字全部
+随机化。**看到 3 个同尺寸的 `.ncx` 级段是正常的，不是 bug**，详见
+`诱饵机制.md`。
+
+**段数不是常量**：`.ncxs` 无人标记时不存在、`.ncxr` 无签名表时不存在、
+`.nct`/`.ncv` 第二套 VMP 没开时不存在。**查产物用 `readelf -SW`，
+别按本文档数段。**
 
 ### 15.3 两套 VMP 分别是什么
 
@@ -852,7 +867,7 @@ bundle NDK 校验）在下面的 `if` 里，删了分支将来恢复时会漏掉
 
 **关键：handler 的「语义」在 `.text`（明文），「指向」在 `.ncs`/`.ncw`（明文）。**
 
-### 15.5 为什么只有 `.ncx`/`.ncxr`/`.ncxh` 加密
+### 15.5 为什么只有 `.ncx`/`.ncxr`/`.xv3n`/`.ncxs` 加密
 
 **实测收益/代价：**
 
@@ -871,7 +886,8 @@ bundle NDK 校验）在下面的 `if` 里，删了分支将来恢复时会漏掉
 |---|---|---|
 | `.ncx` | ✅ | 装两类东西：**（a）VMP 壳**（wrapper，只有 `bl 解释器`，逻辑在 `.nct`/`.ncv`）+ **（b）stringenc 的算法函数**（`nc_strdec_*`，解密全部加密字符串的种子）。**dex2c 转译产物默认【不在】这里** —— 2026-11-18 起它们留 `.text` 明文 + `annotate("+no_obf")`（见 §15.11）|
 | `.ncxr` | ✅ | 签名基准值 `SIG_SALT`(16B)+`SIG_HASH_STORED`(32B)，**×2 份**（`sig_check.c` 与 `nc_link.c` 各 include 一次 `sig_hash.h`，`static const` 各自生成）—— 解开它等于拿到「正确答案」 |
-| `.ncxh` | ✅ | 解锁器本体，静态读它等于拿到算法 |
+| `.xv3n` | ✅ | 解锁器本体，静态读它等于拿到算法（原名 `.ncxh`，2026-12-07 改名）|
+| `.ncxs` | ✅ | 只放**显式标记**的敏感字符串。实测云端 `.rodata` 134 KB 全加密会让 zlib 从 39 KB 涨到 134 KB（+242%），而真正敏感的串只有 4.7 KB —— 只加密它们 APK 仅 +1.7 KB |
 | `.nct`/`.ncv` | ❌ | 解释器是公开 VM 规则（Amice 开源可抄）；字节码的强度来自 VMP 本身 |
 | `.ncr`/`.ncq` | ❌ | **结构性约束**：解 `.ncx` 的钥匙要执行第一套解释器，加密即自锁 |
 | `.ncs`/`.ncw` | ❌ | **结构性约束**：`R_AARCH64_RELATIVE` 重定位槽，加密会覆盖链接器填的指针 → SIGILL |
@@ -928,7 +944,7 @@ boot_key = HKDF(ikm, SALT, "nc-boot-v1")
 
 **② 加密的量和收益不成比例**
 
-加密的只有 `.ncx` / `.ncxr` / `.ncxh` 三个段，而两套 VMP 的
+加密的只有 `.ncx` / `.ncxr` / `.xv3n` 三个段，而两套 VMP 的
 **解释器 + 字节码（`.ncr`/`.ncq`/`.nct`/`.ncv`）全部明文**，
 体积上明文远大于密文。
 
