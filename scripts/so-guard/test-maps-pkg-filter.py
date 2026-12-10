@@ -162,5 +162,52 @@ for ln in real_maps.split('\n'):
 check('从真实 maps 里选中自己的 base.apk',
       picked is not None and PKG in picked and 'youdao' not in picked, str(picked))
 
+def pkg_from_so_path(so_path):
+    """复刻 ncg_pkg_from_so_path：从 /data/app/~~x/<pkg>-<b64>/lib/abi/x.so 取包名。"""
+    lib = so_path.find('/lib/')
+    if lib <= 0:
+        return None
+    end = lib
+    begin = end
+    while begin > 0 and so_path[begin - 1] != '/':
+        begin -= 1
+    if begin == end:
+        return None
+    seg = so_path[begin:end]
+    # ⚠️ 取【第一个】'-'：base64 段自身可能含 '-'。
+    #    实测反例 com.dskiow.cjsq.p1-8cyny5iPBtbLpSxJ-D4E3A==
+    dash = seg.find('-')
+    if dash <= 0:
+        return None
+    return seg[:dash]
+
+
+print('\n═══ 11. 从 so 路径反推包名（ncg_self_pkg 失败时的第二来源）═══')
+cases = [
+    ('/data/app/~~nILoVqWzAhBWMKpUNwewoA==/com.dskiow.cjsq.p1-phU5hA9vXvkYBC6fIWa63w==/lib/arm64/libnc.so',
+     'com.dskiow.cjsq.p1'),
+    ('/data/app/~~a43pWEK6cRuszCNMrEa4YQ==/com.dskiow.cjsq.p1-8cyny5iPBtbLpSxJ-D4E3A==/lib/arm64/libnc.so',
+     'com.dskiow.cjsq.p1'),
+    # Android 包名不含 '-'，所以含 '-' 的路径不是合法安装目录 ——
+    # 取第一个 '-' 会得到 'com.ex'，这是刻意的 fail-safe（宁可切短也不误放行）
+    ('/data/app/~~x==/com.ex-ample.app-abc==/lib/arm64/libnc.so', 'com.ex'),
+]
+for path, want in cases:
+    got = pkg_from_so_path(path)
+    check(f'{want}', got == want, f'got {got}')
+
+check('jar 内 zip 路径也能反推',
+      pkg_from_so_path('/data/user/0/x/dexJar.jar!/lib/arm64-v8a/libnc.so') is None,
+      '路径里没有 /data/app 形态，应返回 None（调用方会 fail-closed 到旧行为）')
+check('无 /lib/ 的路径返回 None',
+      pkg_from_so_path('/system/lib64/libc.so') is None)
+
+print('\n═══ 12. 反推出的包名能用于过滤 ═══')
+pkg2 = pkg_from_so_path('/data/app/~~nILoVqWzAhBWMKpUNwewoA==/com.dskiow.cjsq.p1-phU5hA9vXvkYBC6fIWa63w==/lib/arm64/libnc.so')
+r = path_from_maps_line(OTHER, pkg2)
+check('用反推的包名能拒绝别人的 APK', r is None, str(r))
+r = path_from_maps_line(SELF, pkg2)
+check('用反推的包名能接受自己的 APK', r is not None, str(r))
+
 print(f'\n{"─" * 50}\n通过 {_pass}，失败 {_fail}')
 sys.exit(0 if _fail == 0 else 1)

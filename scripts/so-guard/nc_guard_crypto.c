@@ -469,15 +469,28 @@ uint32_t ncg_rd32(const volatile unsigned char *p) {
 int ncg_self_pkg(char *out, size_t cap) {
     char _cb[24];
     const char *_cp = ncg_path_s(NCG_PATH_CMDLINE, _cb, sizeof(_cb));
-    int fd = _cp ? open(_cp, O_RDONLY) : -1;
+    /* ⚠️⚠️ 2026-12-10 安全修复：改走内联 svc，不用 libc open/read。
+     *
+     * 为什么：本函数在 constructor(50) 里被调（极早），此时 libc 可能尚未
+     * 完成初始化；更重要的是 **open/read 正是「去签名校验」类工具 inline
+     * hook 的目标**（见 ncg_apk_open_ro 的长注释）。读到被重定向的 cmdline
+     * = 拿到错误的包名 = 包名过滤形同虚设 = 锁箱读到别人的 APK 证书。
+     *
+     * 这正是 AGENTS §2 的纪律：「任何读自身关键信息的路径都必须内联 svc」。
+     * 本函数此前是漏改的一处（与 2026-11-25 Nivii 事故同一类）。
+     *
+     * 失败行为不变：返回 -1，调用方按「拿不到包名」处理。 */
+    int fd = _cp ? ncg_apk_open_ro(_cp) : -1;
     if (fd < 0) return -1;
     /* ⚠️ 2026-11-06 从 256 降到 128：为让本函数能过 VMP 的寄存器预算。
      * /proc/self/cmdline 的第一个字段是进程名（= 包名，或带 :remote 后缀），
      * Android 包名上限 255 但那已是极端值；实务上 <64。
      * 128 覆盖正常包名，超长的按截断处理（后续 strlen 长度检查会拒绝）。 */
     char buf[128];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
+    /* 用内联 svc 的 pread（off=0）而非 read：read 会移动 fd 偏移，
+     * 而 pread 不依赖 fd 状态，语义更明确，且与 ncg_apk_pread 同一纪律。 */
+    long n = ncg_apk_pread(fd, buf, sizeof(buf) - 1, 0);
+    ncg_apk_close(fd);
     if (n <= 0) return -1;
     buf[n] = 0;
     char *colon = strchr(buf, ':');

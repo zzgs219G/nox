@@ -2154,17 +2154,84 @@ static size_t ncg_path_from_maps_line(const char *line, char *out, size_t cap,
 }
 
 __attribute__((noinline))
+/* 从 so 路径反推包名（2026-12-10）。
+ *
+ *     /data/app/~~<base64>/<包名>-<base64>/lib/arm64/libnc.so
+ *                           ↑ 这一段
+ *
+ * 为什么需要：ncg_self_pkg 读 /proc/self/cmdline，在 constructor(50) 极早期
+ * 可能拿不到（且它是「去校验」类工具 hook 的目标）。而 so 路径是 dladdr
+ * 给的，一定存在，且里面就含包名 —— 更可靠的第二来源。
+ *
+ * 返回 0 = 成功；-1 = 路径形态不认识。
+ */
+__attribute__((noinline))
+static int ncg_pkg_from_so_path(const char *so_path, char *out, size_t cap) {
+    if (!so_path || !out || cap < 2) return -1;
+    /* 找 ".../<段>/lib/<abi>/xxx.so" 里的 "/lib/" */
+    const char *lib = strstr(so_path, "/lib/");
+    if (!lib || lib == so_path) return -1;
+    /* 往回找这一段之前的 '/' */
+    const char *end = lib;                      /* 指向 '/lib/' 的 '/' */
+    const char *begin = end;
+    while (begin > so_path && begin[-1] != '/') begin--;
+    if (begin == end) return -1;
+    /* begin..end 就是 "<包名>-<base64>"，取到【第一个】'-' 之前。
+     *
+     * ⚠️ 必须是第一个，不能是最后一个：base64 段自身可能含 '-'。
+     * 实测反例（囧次元 1.0.17）：
+     *     com.dskiow.cjsq.p1-8cyny5iPBtbLpSxJ-D4E3A==
+     *                       ↑ 第一个 '-'            ↑ 最后一个 '-'（切这里就错）
+     * Android 包名只允许 [A-Za-z0-9_.]，**不含 '-'**，所以第一个 '-' 一定是
+     * 包名与 base64 的分界。这个 bug 是 test-maps-pkg-filter.py 第 11 组抓到的。 */
+    const char *dash = NULL;
+    for (const char *t = begin; t < end; t++) {
+        if (*t == '-') { dash = t; break; }
+    }
+    if (!dash || dash == begin) return -1;
+    size_t l = (size_t)(dash - begin);
+    if (l == 0 || l >= cap) return -1;
+    memcpy(out, begin, l);
+    out[l] = '\0';
+    return 0;
+}
+
+__attribute__((noinline))
 int ncg_scan_maps_for_base_apk(const char *maps_path,
                                       char *out, size_t cap) {
     int fd = open(maps_path, O_RDONLY);
     if (fd < 0) return -1;
 
     /* 自己的包名：用于剔除「别人的 base.apk」（2026-12-10 安全修复）。
-     * 拿不到就置空 → 调用方 ncg_path_from_maps_line 跳过包名校验，
-     * 退回旧行为。宁可弱一点也不误杀（拿不到 cmdline 的宿主测试场景）。 */
+     *
+     * 两个来源，按可靠性排序：
+     *   ① ncg_self_pkg（/proc/self/cmdline）—— 语义最直接，但 constructor
+     *      极早期可能拿不到，且 open/read 是 hook 目标；
+     *   ② 从自身 so 路径反推 —— dladdr 给的路径一定在，不依赖任何 I/O 之外的
+     *      东西，且路径里就含包名。
+     * 两个都失败 → self_pkg 置空 → 退回旧行为（不过滤）。这是刻意取舍：
+     * 宁可弱一点也不让正常包全部 fail-closed（宿主测试也没有 cmdline）。
+     *
+     * ⚠️ 真机上 ② 几乎总能成功，所以「读到别人 APK」这条路已被堵住。 */
     char self_pkg[128];
     self_pkg[0] = 0;
-    if (ncg_self_pkg(self_pkg, sizeof(self_pkg)) != 0) self_pkg[0] = 0;
+    {
+        int _pr = ncg_self_pkg(self_pkg, sizeof(self_pkg));
+        if (_pr != 0 || self_pkg[0] == 0) {
+            self_pkg[0] = 0;
+            /* ① 失败 → ② 从 so 路径反推 */
+            Dl_info _di;
+            memset(&_di, 0, sizeof(_di));
+            if (dladdr((const void *)&ncg_scan_maps_for_base_apk, &_di) != 0
+                && _di.dli_fname) {
+                if (ncg_pkg_from_so_path(_di.dli_fname, self_pkg,
+                                         sizeof(self_pkg)) != 0)
+                    self_pkg[0] = 0;
+            }
+        }
+        /* 诊断：让真机日志能直接看出包名过滤有没有生效 */
+        ncg_trace_s(NCG_TR_U1_ROOTCAND_OK, self_pkg[0] ? self_pkg : "(none)");
+    }
 
     /* maps 可能上百 KB，按块读，逐行拼装。
      * buf 只是【读块】，line 才累积一行 —— 换行符跨块时 ll 继续累积，
