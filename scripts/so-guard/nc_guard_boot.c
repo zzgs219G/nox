@@ -468,9 +468,113 @@ int ncg_elf_shdr(int fd, uint8_t cls, uint64_t shoff,
  *
  * 只取 .text 一项，不做通用遍历（省体积，也减少 stub 的攻击面）。
  * ELF32/64 双支持见上方的 ncg_elf_hdr / ncg_elf_shdr。 */
+/* ── 从 /proc/self/maps 反查「本 so 的真实可读路径」（2026-12-10）──────
+ *
+ * ⚠️⚠️ 为什么需要：dladdr() 返回的 dli_fname 是【linker 记录的加载路径】，
+ *   它不一定能 open()。
+ *
+ *   真机事故（囧次元 1.0.17，DT_NEEDED 挂 38 个 so 时）：
+ *     · 快手 SDK（com.kwad.sdk.crash.b.So）从 /data/user/0/.../ksad_dex/
+ *       dexJar.jar 里 System.loadLibrary 加载业务 so；
+ *     · 该 so 的 DT_NEEDED 链把 libnc.so 拉起来 —— linker 在【那个 jar 的
+ *       ClassLoader namespace】里重新映射了一份 libnc.so（Android 8.0+
+ *       namespace 隔离，同一 .so 在不同 ns 里是不同实例）；
+ *     · 这一份的 dladdr → dli_fname 是 ".../dexJar.jar!/lib/arm64-v8a/libnc.so"
+ *       （jar 内 zip 路径），open() 必失败；
+ *     · → ncg_stub_find_text 返 -1 → ncg_boot_key 返 -1 → 读槽失败 → -11/-13
+ *       → 锁箱不解 → constructor 执行 .ncx 密文 → SIGILL。
+ *     崩溃栈：#00 libnc.so+0x8a66c（.ncx 内）/ #01 call_constructors
+ *
+ *   注意 namespace 隔离还带来第二个后果：**每份映射有自己的 .bss**，
+ *   所以 ncguard_unlock 的 `static int done` 天然不共享 —— 这是「同一进程
+ *   出现两次 nc0 rc= 日志」的来源，不是 bug。
+ *
+ * 做法：按 soname 在 maps 里找「同一个 so 的、以 / 开头的真实路径」。
+ *   优先 /proc/self/root 前缀（SELinux 下对 /data/app 更稳，与
+ *   ncg_find_apk_path 同一纪律）。找到后由调用方 open 验证。
+ *
+ * 返回 0 = 找到并写入 out；-1 = 没找到。 */
+__attribute__((noinline))
+int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
+    /* soname：so_path 的最后一段（可能是 "libnc.so"，也可能是
+     * ".../dexJar.jar!/lib/arm64-v8a/libnc.so" 的 "libnc.so"） */
+    const char *slash = strrchr(so_path, '/');
+    const char *soname = slash ? slash + 1 : so_path;
+    size_t snl = strlen(soname);
+    if (snl == 0 || snl >= 64) return -1;
+
+    char _mb[24];
+    const char *_mp = ncg_path_s(NCG_PATH_MAPS, _mb, sizeof(_mb));
+    if (!_mp) return -1;
+
+    int fd = open(_mp, O_RDONLY);
+    if (fd < 0) return -1;
+
+    static char buf[512];
+    char line[600];
+    size_t ll = 0;
+    ssize_t n;
+    int hit = -1;
+    while (hit != 0 && (n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c != '\n' && ll + 1 < sizeof(line)) { line[ll++] = c; continue; }
+            line[ll] = 0;
+            ll = 0;
+
+            /* 行里必须含 soname（且其后是行尾/空白，避免 libnc.so.x 误配） */
+            char *q = strstr(line, soname);
+            if (!q) continue;
+            char *after = q + snl;
+            if (*after != '\0' && *after != ' ' && *after != '\t') continue;
+
+            /* 取路径起点：往前扫到空白，且必须以 '/' 开头 */
+            char *start = q;
+            while (start > line && start[-1] != ' ' && start[-1] != '\t') start--;
+            if (*start != '/') continue;
+            /* 拒绝 jar 内 zip 路径与 anon 语法 */
+            int bad = 0;
+            for (char *t = start; t < after; t++) {
+                if (*t == '!' || *t == '[' || *t == ']') { bad = 1; break; }
+            }
+            if (bad) continue;
+
+            size_t l = (size_t)(after - start);
+            if (l == 0 || l >= cap - 12) continue;
+
+            /* ① /proc/self/root 前缀（SELinux 下更稳） */
+            static const char kProcRoot[] = "/proc/self/root";
+            char rc[600];
+            memcpy(rc, kProcRoot, sizeof(kProcRoot) - 1);
+            memcpy(rc + sizeof(kProcRoot) - 1, start, l);
+            rc[sizeof(kProcRoot) - 1 + l] = 0;
+            if (ncg_apk_readable(rc) == 0) {
+                memcpy(out, rc, sizeof(kProcRoot) - 1 + l + 1);
+                hit = 0;
+                break;
+            }
+            /* ② 原路径 */
+            memcpy(out, start, l);
+            out[l] = 0;
+            if (ncg_apk_readable(out) == 0) { hit = 0; break; }
+        }
+    }
+    close(fd);
+    return hit;
+}
+
 __attribute__((noinline))
 int ncg_stub_find_text(const char *so_path, ncg_shdr_t *out) {
     int fd = open(so_path, O_RDONLY);
+    /* ⚠️ 2026-12-10：open 失败时先尝试从 maps 反查真实路径。
+     * 触发场景：从 jar 内 / 其它 namespace 加载（见上方长注释）。
+     * 这是【唯一】能让「多份映射各自解锁」成立的路径 —— 少了它，
+     * 第二份映射必然执行 .ncx 密文。 */
+    if (fd < 0) {
+        char real[600];
+        if (ncg_stub_realpath_from_maps(so_path, real, sizeof(real)) == 0)
+            fd = open(real, O_RDONLY);
+    }
     if (fd < 0) return -1;
     uint8_t cls;
     uint64_t shoff;

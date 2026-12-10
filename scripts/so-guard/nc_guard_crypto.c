@@ -525,7 +525,18 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
      * 逐个 access(R_OK)，**全失败返回 -1**（让调用方 fail-closed 走
      * 明确的 -12，而不是拿死路径去读到 -12 掩盖真因）。 */
     {
-        const char *lib = strstr(so_path, "/lib/");
+        /* ⚠️ 2026-12-10：so_path 可能是 jar 内 zip 路径
+         *   （".../dexJar.jar!/lib/arm64-v8a/libnc.so"，多 namespace 加载时）。
+         *   那种形态下 strstr("/lib/") 会命中 "!/lib/"，拼出
+         *   ".../dexJar.jar!/base.apk" —— 必然不存在。
+         *   先用 maps 反查真实 so 路径，拼出来的 base.apk 才对。
+         *   （失败也无妨：下面两条候选各有 readable 校验，会自然 fail-closed） */
+        char real_so[600];
+        const char *so_use = so_path;
+        if (ncg_stub_realpath_from_maps(so_path, real_so, sizeof(real_so)) == 0)
+            so_use = real_so;
+
+        const char *lib = strstr(so_use, "/lib/");
         char cand[512];
         char rootcand[544];
         size_t dirlen, bl;
@@ -536,14 +547,14 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
             ncg_trace(NCG_TR_U1_NO_LIB);
             return -1;
         }
-        dirlen = (size_t)(lib - so_path);
+        dirlen = (size_t)(lib - so_use);
         bl = sizeof(kBase) - 1;
 
         /* ① /proc/self/root 前缀：SELinux 下对 /data/app 更稳（同第一线） */
         if (dirlen + 10 + bl + 1 < sizeof(rootcand)) {
             static const char kProcRoot[] = "/proc/self/root";
             memcpy(rootcand, kProcRoot, sizeof(kProcRoot) - 1);
-            memcpy(rootcand + sizeof(kProcRoot) - 1, so_path, dirlen);
+            memcpy(rootcand + sizeof(kProcRoot) - 1, so_use, dirlen);
             memcpy(rootcand + sizeof(kProcRoot) - 1 + dirlen, kBase, bl + 1);
             {
                 int _r = ncg_apk_readable(rootcand);
@@ -557,7 +568,7 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
         }
         /* ② 原路径 */
         if (dirlen + bl + 1 <= sizeof(cand)) {
-            memcpy(cand, so_path, dirlen);
+            memcpy(cand, so_use, dirlen);
             memcpy(cand + dirlen, kBase, bl + 1);
             {
                 int _r = ncg_apk_readable(cand);

@@ -346,6 +346,17 @@ int ncg_debug_log_path(char *out, size_t cap);
  *    （整文件 VMP，内联汇编在 VM 转换后语义不可靠，2026-11-24 实测）。 */
 int ncg_apk_readable(const char *path);
 
+/* 从 /proc/self/maps 反查某个 so 的真实可读路径（2026-12-10）。
+ *
+ * 为什么需要：dladdr() 的 dli_fname 是 linker 记录的【加载路径】，
+ * 多 namespace / jar 内加载时是 zip 路径（".../x.jar!/lib/abi/x.so"），
+ * open() 打不开 → 解锁链断 → .ncx 保持密文 → 执行密文 SIGILL。
+ *
+ * 返回 0 = 找到并写入 out；-1 = 没找到（调用方应 fail-closed）。
+ * 定义在 nc_guard_boot.c（.text，明文），供 crypto.c 的
+ * ncg_find_apk_path 与 ncg_stub_find_text 共用。 */
+int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap);
+
 /* APK 读取的内联 svc 封装（2026-11-25）：open/fstat/pread 也会被
  * 去签名校验工具 hook —— 锁箱读证书必须绕开。实现在 nc_guard_paths.c
  * （非 VMP 编译单元）。语义同 libc，失败返回负 errno。 */
