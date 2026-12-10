@@ -2234,6 +2234,9 @@ void ncg_probe_instances_fwd(const void *self_base) {
     /* 最多记 8 个不同 inode（实际不会有这么多，防越界） */
     unsigned long ino[8];
     int nino = 0;
+    /* 最多记 32 个映射区间 */
+    unsigned long rstart[32], rend[32];
+    int nrange = 0;
 
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
         for (ssize_t i = 0; i < n; i++) {
@@ -2244,6 +2247,38 @@ void ncg_probe_instances_fwd(const void *self_base) {
 
             if (!strstr(line, "libnc.so")) continue;
             lines++;
+
+            /* 记录映射区间的起止地址（用于数实例） */
+            {
+                unsigned long a0 = 0, a1 = 0;
+                const char *q = line;
+                int hi = 0;
+                while (*q && hi < 16) {
+                    char c = *q;
+                    int v;
+                    if (c >= '0' && c <= '9') v = c - '0';
+                    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+                    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+                    else break;
+                    a0 = a0 * 16 + (unsigned long)v;
+                    hi++; q++;
+                }
+                if (*q == '-') {
+                    q++;
+                    hi = 0;
+                    while (*q && hi < 16) {
+                        char c = *q;
+                        int v;
+                        if (c >= '0' && c <= '9') v = c - '0';
+                        else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+                        else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+                        else break;
+                        a1 = a1 * 16 + (unsigned long)v;
+                        hi++; q++;
+                    }
+                }
+                if (a1 && nrange < 32) { rstart[nrange] = a0; rend[nrange] = a1; nrange++; }
+            }
 
             /* maps 行格式：addr perms offset dev inode path
              *   "7c00-7c01 r-xp 00001000 fd:05 1234 /data/.../libnc.so"
@@ -2295,11 +2330,17 @@ void ncg_probe_instances_fwd(const void *self_base) {
      * （见 ncg_death_notice 的同款理由）。诊断数据必须拿到，不能靠猜。 */
     if (__android_log_print) {
         __android_log_print(4, "nc",
-            "PROBE lines=%d inodes=%d base=%08lx",
+            "PROBE lines=%d inodes=%d self=%08lx",
             lines, nino,
             (unsigned long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
-        for (int k = 0; k < nino; k++)
-            __android_log_print(4, "nc", "PROBE inode[%d]=%lu", k, ino[k]);
+        /* 逐行打印映射区间：靠【起始地址成组】数出真实实例数。
+         * 同一实例的各段起始地址落在连续的一小段范围内（base ~ base+0x130000），
+         * 不同实例的 base 相差很远（实测 0x76aaf000 vs 0xf4c1c000）。
+         * 只打行数看不出是几份 —— 5→13 是「多 8 行」，8 不能被 5 整除，
+         * 说明不止 1 份额外实例。必须打印地址才能数清。 */
+        for (int k = 0; k < nrange && k < 32; k++)
+            __android_log_print(4, "nc", "PROBE range[%d]=%08lx-%08lx",
+                                k, rstart[k], rend[k]);
     }
 }
 
