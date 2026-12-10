@@ -571,9 +571,20 @@ int ncg_stub_find_text(const char *so_path, ncg_shdr_t *out) {
      * 这是【唯一】能让「多份映射各自解锁」成立的路径 —— 少了它，
      * 第二份映射必然执行 .ncx 密文。 */
     if (fd < 0) {
+        /* 诊断（2026-12-10）：多 namespace 事故排查需要知道两件事 ——
+         *   ① dladdr 给的原始路径是什么（多半是 jar 内 zip 路径）
+         *   ② maps 反查有没有找到、找到的是什么
+         * 用既有 NCG_TR_U1_SO_PATH / NCG_TR_U1_ROOTCAND_OK 两个 id 承载，
+         * 不新增枚举（改枚举要同步 gen-trace.py，代价大于收益）。 */
+        ncg_trace_s(NCG_TR_U1_SO_PATH, so_path);
         char real[600];
-        if (ncg_stub_realpath_from_maps(so_path, real, sizeof(real)) == 0)
+        int rr = ncg_stub_realpath_from_maps(so_path, real, sizeof(real));
+        ncg_trace_i(NCG_TR_U1_ROOTCAND, (long long)rr);
+        if (rr == 0) {
+            ncg_trace_s(NCG_TR_U1_ROOTCAND_OK, real);
             fd = open(real, O_RDONLY);
+            ncg_trace_i(NCG_TR_U1_PLAINCAND, (long long)fd);
+        }
     }
     if (fd < 0) return -1;
     uint8_t cls;
@@ -2080,7 +2091,8 @@ static void ncg_boot_init(void) {
  *   ③ 不含 '[' ']' '='          ④ 能 open 打开（最终判据，在调用方做）
  */
 __attribute__((noinline))
-static size_t ncg_path_from_maps_line(const char *line, char *out, size_t cap) {
+static size_t ncg_path_from_maps_line(const char *line, char *out, size_t cap,
+                                      const char *self_pkg) {
     /* 只认行尾就是 base.apk 的（排除 `base.apk!/lib/...` 这种 APK 内
      * zip 路径 —— 那是加载 .so 用的，不是 APK 本体）。 */
     const char *p = strstr(line, "base.apk");
@@ -2106,6 +2118,36 @@ static size_t ncg_path_from_maps_line(const char *line, char *out, size_t cap) {
         if (*q == '[' || *q == ']') return 0;
     }
 
+    /* ⚠️⚠️ 2026-12-10 安全修复：候选必须是【自己的】APK。
+     *
+     * 真机事故（囧次元 1.0.17）：快手 SDK 在自己进程里映射了
+     *   /data/app/~~J6zj7BAonmnSkp7ThXTrBA==/com.youdao.dict-.../base.apk
+     * 而本函数只找「第一个含 base.apk 的行」，于是把它当成了自己的 APK
+     *   → 读到有道词典的证书 → 派生出的 k_so 错 → MAC 校验失败 → -11
+     *   → .ncx 不解 → constructor 执行密文 → SIGILL。
+     *
+     * 这不只是兼容问题，是【安全漏洞】：攻击者在自己进程里 mmap 任意一个
+     * 用相同证书签名的 APK，就能让锁箱读到「正确」的证书而放行。
+     *
+     * Android 的安装目录命名规则是固定的：
+     *     /data/app/~~<base64>/<包名>-<base64>/base.apk
+     * 所以判据是「路径里必须出现 '/<自己包名>-'」。self_pkg 为空时
+     * 不做校验（保持旧行为，仅用于宿主测试）。
+     *
+     * 注意不能简单用 strstr(path, pkg)：包名可能互为前缀
+     * （com.a 与 com.a.b），加 '/' 前缀与 '-' 后缀才能精确切分。 */
+    if (self_pkg && self_pkg[0]) {
+        size_t pl = strlen(self_pkg);
+        int ok = 0;
+        const char *q = start;
+        while ((q = strstr(q, self_pkg)) != NULL) {
+            /* 左边必须是 '/'，右边必须是 '-' */
+            if (q > start && q[-1] == '/' && q[pl] == '-') { ok = 1; break; }
+            q++;
+        }
+        if (!ok) return 0;
+    }
+
     memcpy(out, start, l);
     out[l] = '\0';
     return l;
@@ -2116,6 +2158,13 @@ int ncg_scan_maps_for_base_apk(const char *maps_path,
                                       char *out, size_t cap) {
     int fd = open(maps_path, O_RDONLY);
     if (fd < 0) return -1;
+
+    /* 自己的包名：用于剔除「别人的 base.apk」（2026-12-10 安全修复）。
+     * 拿不到就置空 → 调用方 ncg_path_from_maps_line 跳过包名校验，
+     * 退回旧行为。宁可弱一点也不误杀（拿不到 cmdline 的宿主测试场景）。 */
+    char self_pkg[128];
+    self_pkg[0] = 0;
+    if (ncg_self_pkg(self_pkg, sizeof(self_pkg)) != 0) self_pkg[0] = 0;
 
     /* maps 可能上百 KB，按块读，逐行拼装。
      * buf 只是【读块】，line 才累积一行 —— 换行符跨块时 ll 继续累积，
@@ -2130,7 +2179,7 @@ int ncg_scan_maps_for_base_apk(const char *maps_path,
             if (c == '\n' || ll + 1 >= sizeof(line)) {
                 line[ll] = 0;
                 ll = 0;
-                if (ncg_path_from_maps_line(line, out, cap) > 0) {
+                if (ncg_path_from_maps_line(line, out, cap, self_pkg) > 0) {
                     /* 最终判据：能读才算数（防"格式合法但文件不存在"）。
                      *
                      * ⚠️⚠️ 2026-11-25 真机事故（Nivii）：这里原本是
