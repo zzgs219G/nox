@@ -2288,6 +2288,19 @@ void ncg_probe_instances_fwd(const void *self_base) {
     ncg_trace_i(NCG_TR_U18_DISTINCT_INODES, (long long)nino);
     ncg_trace_i(NCG_TR_U19_SELF_BASE,
                 (long long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
+
+    /* ⚠️ 同时打 logcat（2026-12-11）：首次实测发现日志文件里没出现这三行，
+     * 原因待查（可能是 ncg_debug_log_path 在构造早期返回失败）。
+     * logcat 走 /dev/log socket，不依赖 FUSE，构造早期必然可用
+     * （见 ncg_death_notice 的同款理由）。诊断数据必须拿到，不能靠猜。 */
+    if (__android_log_print) {
+        __android_log_print(4, "nc",
+            "PROBE lines=%d inodes=%d base=%08lx",
+            lines, nino,
+            (unsigned long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
+        for (int k = 0; k < nino; k++)
+            __android_log_print(4, "nc", "PROBE inode[%d]=%lu", k, ino[k]);
+    }
 }
 
 int ncg_scan_maps_for_base_apk(const char *maps_path,
