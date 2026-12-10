@@ -123,6 +123,9 @@ STAGES = [
     ("U15_OK", "U15 OK 所有段已解密"),
     ("U15_FAIL", "U15 FAIL 逐段解密 rc"),
     ("U16_DONE", "U16 解锁完成（ncg_unlocked=1）"),
+    ("U17_MAPS_LINES", "U17 本进程 maps 里 libnc.so 的映射行数"),
+    ("U18_DISTINCT_INODES", "U18 本进程 libnc.so 的不同 inode 数"),
+    ("U19_SELF_BASE", "U19 本实例 dladdr 基址低32位"),
 ]
 
 

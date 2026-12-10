@@ -1323,11 +1323,17 @@ int ncg_head_unlock(const void *self_addr) {
      * ⚠️ 追踪点只加在【分支入口】和【失败返回前】，不加在每条语句前 ——
      *    后者会让日志淹没在噪音里，反而看不出阶段边界。 */
     ncg_trace(NCG_TR_U1_ENTER);
+    /* 前向声明：探针定义在文件后段（与 maps 扫描同处），这里先声明 */
+    void ncg_probe_instances_fwd(const void *);
     if (ncg_resolve_self(self_addr, &base, so_path, sizeof(so_path)) != 0) {
         ncg_trace(NCG_TR_U1_FAIL);
         return -1;
     }
     ncg_trace_s(NCG_TR_U1_OK_PATH, so_path);
+    /* 实测探针（2026-12-10）：数出本进程 libnc.so 的真实映射份数。
+     * 放在这里（拿到 base 之后、解锁之前）—— 此时 maps 已含本实例，
+     * 且尚未做任何 mprotect，数据最干净。 */
+    ncg_probe_instances_fwd(base);
 
     ncg_shdr_t sec, slot;
     ncg_trace(NCG_TR_U2_ENTER);
@@ -2197,6 +2203,93 @@ static int ncg_pkg_from_so_path(const char *so_path, char *out, size_t cap) {
 }
 
 __attribute__((noinline))
+/* ── 实测探针：本进程里 libnc.so 到底被映射了几份（2026-12-10）────────
+ *
+ * 为什么要写这个：先前凭「logcat 里 nc0 出现 2 次」推断「有 2 份实例」，
+ * 那是【猜测】。可能有的实例没打日志（例如 rc 提前返回），也可能实际
+ * 有 5~10 份。没有实测就据此设计优化方案，等于在错误前提上盖房子。
+ *
+ * 统计口径：
+ *   · maps 含 "libnc.so" 的行数 —— 注意一份 so 通常有 2~4 个映射段
+ *     （r--p 只读段 / r-xp 代码段 / rw-p 数据段），所以这个数字【不是】
+ *     实例数，只用于判断「有没有多份」以及粗估
+ *   · 不同的 inode 数 —— 这个才是关键：同一文件被 dlopen 两次（同 inode）
+ *     还是不同文件副本（不同 inode）
+ *   · 再加上 inode → 出现次数，能算出每个 inode 对应几组映射
+ *
+ * ⚠️ 只在 maps 可读时工作；读不到就只打 0，不阻断解锁。 */
+void ncg_probe_instances_fwd(const void *self_base) {
+    char _mb[24];
+    const char *mp = ncg_path_s(NCG_PATH_MAPS, _mb, sizeof(_mb));
+    if (!mp) return;
+
+    int fd = open(mp, O_RDONLY);
+    if (fd < 0) return;
+
+    static char buf[512];
+    char line[600];
+    size_t ll = 0;
+    ssize_t n;
+    int lines = 0;
+    /* 最多记 8 个不同 inode（实际不会有这么多，防越界） */
+    unsigned long ino[8];
+    int nino = 0;
+
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c != '\n' && ll + 1 < sizeof(line)) { line[ll++] = c; continue; }
+            line[ll] = 0;
+            ll = 0;
+
+            if (!strstr(line, "libnc.so")) continue;
+            lines++;
+
+            /* maps 行格式：addr perms offset dev inode path
+             *   "7c00-7c01 r-xp 00001000 fd:05 1234 /data/.../libnc.so"
+             * 倒数第二个字段是 inode。取法：找到路径起点，再往前回溯两段。 */
+            {
+                const char *pth = strstr(line, "/");
+                unsigned long cur = 0;
+                int got = 0;
+                if (pth && pth > line) {
+                    /* 从路径前一个空格往前，跳过路径本身之前那格（inode）之前
+                     * 没有更简单的办法——直接扫描整行取最后一个 "dev:xx NNNN" */
+                    const char *t = line;
+                    unsigned long last_num = 0;
+                    while (t < pth) {
+                        if (*t >= '0' && *t <= '9') {
+                            unsigned long v = 0;
+                            while (t < pth && *t >= '0' && *t <= '9') {
+                                v = v * 10 + (unsigned long)(*t - '0');
+                                t++;
+                            }
+                            last_num = v;
+                            got = 1;
+                            continue;
+                        }
+                        t++;
+                    }
+                    cur = last_num;
+                }
+                if (!got) continue;
+                /* 记录不同 inode */
+                {
+                    int seen = 0;
+                    for (int k = 0; k < nino; k++) if (ino[k] == cur) { seen = 1; break; }
+                    if (!seen && nino < 8) ino[nino++] = cur;
+                }
+            }
+        }
+    }
+    close(fd);
+
+    ncg_trace_i(NCG_TR_U17_MAPS_LINES, (long long)lines);
+    ncg_trace_i(NCG_TR_U18_DISTINCT_INODES, (long long)nino);
+    ncg_trace_i(NCG_TR_U19_SELF_BASE,
+                (long long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
+}
+
 int ncg_scan_maps_for_base_apk(const char *maps_path,
                                       char *out, size_t cap) {
     int fd = open(maps_path, O_RDONLY);
