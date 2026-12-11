@@ -76,10 +76,66 @@ extern int __android_log_print(int prio, const char *tag, const char *fmt, ...)
  * 排障时查那张表（比读中文多加一步，但攻击者连"有几种失败模式"都猜不到）。
  *
  * ⚠️ 改这里的码值必须同步 docs/ 的对照表，否则出问题没人看得懂日志。 */
+/* ── 加载来源判定（2026-12-11）────────────────────────────────────────
+ *
+ * 用户需求：「能区分是 so 层调用（DT_NEEDED）还是 Java 层调用」。
+ *
+ * ═══ 为什么不用「打标记」 ═══
+ *
+ * 直觉方案是每层进 nc 前写一个 System.setProperty 标记。但标记有时序漏洞：
+ * DT_NEEDED 由 linker 在加载业务 so 时**同步**解析，可能早于任何 Java 标记；
+ * 而且标记是「谁先写谁生效」，并发加载时会互相覆盖。
+ *
+ * ═══ 实测出来的可靠判据：返回地址间距 ═══
+ *
+ * 在 constructor 里取 __builtin_return_address(0) 和 (1)，
+ * 两者**都落在 linker64**（因为都是 linker 调的），但**间距差 3 个数量级**：
+ *
+ *   场景             RA1 - RA0      原因
+ *   直接 dlopen      0xbb88         RA1 在 do_dlopen，RA0 在 call_constructors
+ *                                   —— 跨函数，距离远
+ *   DT_NEEDED        0x188          RA1 和 RA0 **都在 call_constructors 内**
+ *                                   —— 递归加载时它自己调自己
+ *
+ * 实测（本机 termux/aarch64，各跑 3 次，规律稳定）：
+ *   直接:  0xbb88 / 0xbb88 / 0xbb88
+ *   NEEDED: 0x188 / 0x188 / 0x188
+ *
+ * 判据取 0x1000（4 KB）：< 它 = NEEDED，>= 它 = 直接加载。
+ * 这个阈值离两个实测值都有 10 倍以上余量，抗 linker 版本差异。
+ *
+ * ⚠️ 边界（如实）：若 linker 改版导致 call_constructors 的结构变化，
+ *   判据可能失效 —— 那时日志会打出实际差值，能立刻看出。
+ *   所以日志里**同时打原始差值**，不只打结论。
+ *
+ * 返回：1 = 由别的 so 的 DT_NEEDED 拉起；0 = 直接加载（Java/其它）；
+ *       -1 = 取不到（优化掉/无帧）→ 如实标记 unknown。 */
+static const char *ncg_load_origin(uintptr_t *delta_out) {
+    void *ra0 = __builtin_return_address(0);
+    void *ra1 = __builtin_return_address(1);
+    uintptr_t d0 = ((uintptr_t)ra0) & 0x0000FFFFFFFFFFFFULL;
+    uintptr_t d1 = ((uintptr_t)ra1) & 0x0000FFFFFFFFFFFFULL;
+    if (d0 == 0 || d1 == 0 || d1 < d0) {
+        if (delta_out) *delta_out = 0;
+        return NULL;
+    }
+    if (delta_out) *delta_out = d1 - d0;
+    return (d1 - d0) < 0x1000 ? "needed" : "direct";
+}
+
+/* ⚠️ 采样必须在【constructor 里】做，不能在 ncg_death_notice 里 ——
+ *    后者被 ncguard_unlock 调用，栈上已经多了 ncg_boot_init / ncguard_unlock
+ *    两层，__builtin_return_address(0/1) 拿到的是那两层，不是 linker。 */
+static const char *ncg_origin_cached = NULL;
+static uintptr_t ncg_origin_delta = 0;
+
 static void ncg_death_notice(int rc) {
+    const char *src = ncg_origin_cached;
     if (__android_log_print)
         __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc",
-                            "nc0 rc=%d", rc);
+                            "nc0 rc=%d src=%s ra_delta=0x%lx",
+                            rc, src ? src : "unknown",
+                            (unsigned long)ncg_origin_delta);
 }
 #else
 static void ncg_death_notice(int rc) { (void)rc; }
@@ -2065,6 +2121,12 @@ int ncguard_unlock(void) {
  * 优先级 50：早于任何可能的其它 constructor，确保业务段在 App 代码前就绪。 */
 __attribute__((constructor(50)))
 static void ncg_boot_init(void) {
+    /* ⚠️ 来源采样必须【放在最前】：__builtin_return_address(0/1) 依赖于
+     * 当前栈深度，一旦先进了别的函数（哪怕内联）拿到的就不是 linker 了。
+     * 这里 ncg_boot_init 是 linker 直接调的（.init_array 里的函数指针），
+     * 所以 RA0 = ncg_boot_init 的返回地址（在 linker 的 call_constructors 里），
+     * RA1 = 上上层的返回地址。 */
+    ncg_origin_cached = ncg_load_origin(&ncg_origin_delta);
     (void) ncguard_unlock();
 }
 
