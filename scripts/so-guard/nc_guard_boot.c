@@ -131,11 +131,51 @@ static uintptr_t ncg_origin_delta = 0;
 
 static void ncg_death_notice(int rc) {
     const char *src = ncg_origin_cached;
+    char buf[96];
+    int n = 0;
+    /* ⚠️ 2026-12-11 用户反馈「找不到日志」：这行原来只进 logcat，
+     *    而 logcat 很快被后续日志冲掉（App 跑几轮就没了）。
+     *    现在同时写进 ncguard_log.md（与其它 trace 同一个文件），
+     *    随时能翻。 */
+    {
+        /* 手工拼，不用 snprintf（本文件既有纪律：解密链避免 libc 路径） */
+        const char *a = "nc0 rc=";
+        const char *b = " src=";
+        const char *c = " ra_delta=0x";
+        while (*a && n < (int)sizeof(buf) - 1) buf[n++] = *a++;
+        /* rc：可能是负数 —— 用局部副本，别改参数（调用方还要用） */
+        {
+            int v = rc;
+            char tmp[12]; int k = 0;
+            if (v < 0) { buf[n++] = '-'; v = -v; }
+            if (v == 0) tmp[k++] = '0';
+            while (v > 0 && k < (int)sizeof(tmp)) { tmp[k++] = (char)('0' + v % 10); v /= 10; }
+            while (k > 0) buf[n++] = tmp[--k];
+        }
+        while (*b && n < (int)sizeof(buf) - 1) buf[n++] = *b++;
+        while (src && *src && n < (int)sizeof(buf) - 1) buf[n++] = *src++;
+        while (*c && n < (int)sizeof(buf) - 1) buf[n++] = *c++;
+        {
+            unsigned long d = (unsigned long)ncg_origin_delta;
+            char tmp[20]; int k = 0;
+            if (d == 0) tmp[k++] = '0';
+            while (d > 0 && k < (int)sizeof(tmp)) {
+                int h = (int)(d & 0xF);
+                tmp[k++] = (char)(h < 10 ? '0' + h : 'a' + h - 10);
+                d >>= 4;
+            }
+            while (k > 0) buf[n++] = tmp[--k];
+        }
+        buf[n] = '\0';
+    }
     if (__android_log_print)
-        __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc",
-                            "nc0 rc=%d src=%s ra_delta=0x%lx",
-                            rc, src ? src : "unknown",
-                            (unsigned long)ncg_origin_delta);
+        __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc", "%s", buf);
+    /* 同时写文件（ncguard_log.md）。ncg_death_notice 在 .text，
+     * ncg_report_flush 也在 .text，可直接调用。 */
+    {
+        extern int ncg_report_flush(const char *, size_t);
+        (void)ncg_report_flush(buf, (size_t)n);
+    }
 }
 #else
 static void ncg_death_notice(int rc) { (void)rc; }
