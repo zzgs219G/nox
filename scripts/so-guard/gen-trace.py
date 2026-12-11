@@ -126,6 +126,8 @@ STAGES = [
     ("U17_MAPS_LINES", "U17 本进程 maps 里 libnc.so 的映射行数"),
     ("U18_DISTINCT_INODES", "U18 本进程 libnc.so 的不同 inode 数"),
     ("U19_SELF_BASE", "U19 本实例 dladdr 基址低32位"),
+    ("U20_LOAD_SRC", "U20 nc 加载来源（needed=so依赖带起 / direct=Java主动）"),
+    ("U20_LOAD_DELTA", "U20 判据原始值（needed≈0x188 / direct≈0xbb88）"),
 ]
 
 

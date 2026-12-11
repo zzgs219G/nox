@@ -273,6 +273,12 @@ typedef enum {
     NCG_TR_U17_MAPS_LINES,
     NCG_TR_U18_DISTINCT_INODES,
     NCG_TR_U19_SELF_BASE,
+    /* 2026-12-11 加载来源：payload 是 "needed" / "direct" / "unknown"。
+     * 走 ncg_trace_s（与其它 trace 同一套密文文案表），
+     * 不再手拼字符串 + 直接 __android_log_print（那违反本仓库纪律：
+     * 明文会进 .rodata，且绕过了 gen-trace.py 的密文化）。 */
+    NCG_TR_U20_LOAD_SRC,
+    NCG_TR_U20_LOAD_DELTA,
 } ncg_tr;
 
 /* RPT 文案 ID（顺序与 ncg_report_tab 表一致，同一列表生成）*/

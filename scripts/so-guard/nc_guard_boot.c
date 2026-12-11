@@ -54,6 +54,14 @@
  * 对逆向者的暴露：只有 rc 码与防线标识，不含任何密钥/结构信息；
  * 读 logd 需要 adb/root —— 与读 tombstone 同级，不新增泄露面。 */
 #if NCG_REPORT_ENABLE
+/* ⚠️ 2026-12-11：本 #if 块内的 ncg_death_notice 要用 ncg_trace_i/s 与
+ *    NCG_TR_U20_* 枚举，它们的声明/定义在 nc_guard_internal.h ——
+ *    而那个头在本文件 176 行才 include（在 #if 块【之后】）。
+ *    所以这里补一次 include（有 include guard，重复无害）。
+ *    ⚠️ 不能用「把函数挪到 include 之后」的办法 —— 上次那样做切断了
+ *       #if/#else/#endif 结构，编译直接失败。 */
+#include "nc_guard_internal.h"
+
 /* ⚠️ 用 weak symbol 而不是 #ifdef __ANDROID__：Termux 的 clang 同样定义
  * __ANDROID__，宿主测试 so 会引用 __android_log_print 且无 liblog 可链
  * → dlopen 失败（2026-11-24 实测 V6/V7/V12a 三连红）。weak 缺失时指针
@@ -129,53 +137,29 @@ static const char *ncg_load_origin(uintptr_t *delta_out) {
 static const char *ncg_origin_cached = NULL;
 static uintptr_t ncg_origin_delta = 0;
 
+/* ⚠️ 2026-12-11 重写：原实现手拼字符串 + 直接 __android_log_print
+ *    + 直接 ncg_report_flush，**绕过了本仓库的日志系统**。两条纪律都不符：
+ *      ① 明文格式串进 .rodata（"nc0 rc=" 被 strings 直接命中）
+ *      ② 绕过 gen-trace.py 的密文化，与其它 trace 不一致
+ *
+ *    现改为走 ncg_trace_i / ncg_trace_s（密文文案表 + 枚举 ID），
+ *    与 U1~U19 同一套。日志长这样：
+ *        [NCG-TRACE] 20:45:45.340  U20 nc 加载来源...=needed
+ *        [NCG-TRACE] 20:45:45.340  U20 判据原始值...=392
+ *
+ * ⚠️ ncg_trace_* 声明在 nc_guard_internal.h（本文件 176 行才 include），
+ *    而本函数在 132 行 —— 前向声明放在这里，不改动 #if/#endif 结构
+ *    （上次把整块挪到 include 之后，切断了 __ANDROID__ 分支，编译失败）。 */
+void ncg_trace_i(int id, long long v);
+void ncg_trace_s(int id, const char *s);
+
 static void ncg_death_notice(int rc) {
-    const char *src = ncg_origin_cached;
-    char buf[96];
-    int n = 0;
-    /* ⚠️ 2026-12-11 用户反馈「找不到日志」：这行原来只进 logcat，
-     *    而 logcat 很快被后续日志冲掉（App 跑几轮就没了）。
-     *    现在同时写进 ncguard_log.md（与其它 trace 同一个文件），
-     *    随时能翻。 */
-    {
-        /* 手工拼，不用 snprintf（本文件既有纪律：解密链避免 libc 路径） */
-        const char *a = "nc0 rc=";
-        const char *b = " src=";
-        const char *c = " ra_delta=0x";
-        while (*a && n < (int)sizeof(buf) - 1) buf[n++] = *a++;
-        /* rc：可能是负数 —— 用局部副本，别改参数（调用方还要用） */
-        {
-            int v = rc;
-            char tmp[12]; int k = 0;
-            if (v < 0) { buf[n++] = '-'; v = -v; }
-            if (v == 0) tmp[k++] = '0';
-            while (v > 0 && k < (int)sizeof(tmp)) { tmp[k++] = (char)('0' + v % 10); v /= 10; }
-            while (k > 0) buf[n++] = tmp[--k];
-        }
-        while (*b && n < (int)sizeof(buf) - 1) buf[n++] = *b++;
-        while (src && *src && n < (int)sizeof(buf) - 1) buf[n++] = *src++;
-        while (*c && n < (int)sizeof(buf) - 1) buf[n++] = *c++;
-        {
-            unsigned long d = (unsigned long)ncg_origin_delta;
-            char tmp[20]; int k = 0;
-            if (d == 0) tmp[k++] = '0';
-            while (d > 0 && k < (int)sizeof(tmp)) {
-                int h = (int)(d & 0xF);
-                tmp[k++] = (char)(h < 10 ? '0' + h : 'a' + h - 10);
-                d >>= 4;
-            }
-            while (k > 0) buf[n++] = tmp[--k];
-        }
-        buf[n] = '\0';
-    }
+    /* rc 是失败码，排障关键，不能丢 —— 但仍走 logcat（与重写前一致）。
+     * 来源信息走 ncg_trace（进 ncguard_log.md + logcat 双通道）。 */
     if (__android_log_print)
-        __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc", "%s", buf);
-    /* 同时写文件（ncguard_log.md）。ncg_death_notice 在 .text，
-     * ncg_report_flush 也在 .text，可直接调用。 */
-    {
-        extern int ncg_report_flush(const char *, size_t);
-        (void)ncg_report_flush(buf, (size_t)n);
-    }
+        __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc", "rc=%d", rc);
+    ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
+    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
 }
 #else
 static void ncg_death_notice(int rc) { (void)rc; }
