@@ -1354,12 +1354,27 @@ static void rp_trace_line(const char *stage, const char *payload) {
  *
  * ⚠️ ID 必须用 nc_guard_internal.h 里的 NCG_TR_* 枚举，
  *    直接写数字会在 STAGES 顺序变动时静默错位。 */
+/* 阶段名缓冲。⚠️ 单位是【字节】，不是字符 —— 文案是中文，UTF-8 下
+ * 一个汉字 3 字节。2026-12-12 实测：U20_LOAD_SRC 的文案 42 个字符 /
+ * **66 字节**，超过原来的 char[64] → `stage[len]='\0'` 越界写栈 →
+ * 破坏调用方栈帧 → 该条及后续 trace 全部静默丢失（真机 34 条 trace
+ * 都在、唯独缺 U20，查了三轮才定位到这里）。
+ *
+ * 修法两层：
+ *   ① 缓冲放大到 256（足够容纳任何文案 + 余量）
+ *   ② 写入前按缓冲上限截断，即使将来再加长文案也不会越界
+ *      —— 「靠缓冲够大」是脆弱的，越界防线必须显式。 */
+#define NCG_TRACE_STAGE_MAX 256
+
 static void rp_trace_by_id(int id, const char *payload) {
-    char stage[64];
+    char stage[NCG_TRACE_STAGE_MAX];
+    int len;
     if (id < 0 || id >= NCG_TRACE_TAB_COUNT) return;
-    ncg_trace_ctr_xor(ncg_trace_tab[id].blob, (uint8_t)id,
-                      ncg_trace_tab[id].len, stage);
-    stage[ncg_trace_tab[id].len] = '\0';
+    len = ncg_trace_tab[id].len;
+    if (len < 0) len = 0;
+    if (len > NCG_TRACE_STAGE_MAX - 1) len = NCG_TRACE_STAGE_MAX - 1;
+    ncg_trace_ctr_xor(ncg_trace_tab[id].blob, (uint8_t)id, len, stage);
+    stage[len] = '\0';
     rp_trace_line(stage, payload);
 }
 

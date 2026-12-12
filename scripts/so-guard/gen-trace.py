@@ -44,6 +44,7 @@
 """
 import hashlib
 import struct
+import sys
 
 # 与 nc_guard_paths.c 同一把 key（同一设施、同一威胁模型）。
 # 若要改成每次构建随机，两边必须一起改 —— 只改一边会让另一张表解不开。
@@ -233,6 +234,32 @@ REPORT_STAGES = [
 REPORT_MSG_BASE = 0x80
 
 
+def _check_stage_len(stages, limit=255):
+    """校验每条文案的 UTF-8 字节数不超过 stage 缓冲上限（含结尾 \0）。
+
+    ⚠️ 为什么在生成期查（2026-12-12 实测事故）：
+       rp_trace_by_id() 里是 `char stage[64]; stage[tab[id].len]='\0';`
+       而 len 是**字节数**。U20_LOAD_SRC 文案 42 个字符、**66 字节**（中文
+       在 UTF-8 下 3 字节/字）→ 越界写栈 → 破坏调用方栈帧 → 该条及后续
+       trace 全部静默丢失。真机现象：34 条 trace 都在，唯独缺 U20，
+       查了三轮（挪位置、换包、反汇编），最后才发现是缓冲越界。
+
+       靠「缓冲够大」是脆弱的；在生成期把长度卡住，加长文案立刻失败。
+    """
+    bad = []
+    for name, msg in stages:
+        n = len(msg.encode('utf-8'))
+        if n > limit:
+            bad.append((name, n, msg))
+    if bad:
+        for name, n, msg in bad:
+            print(f"✗ STAGES 文案超长: {name} = {n} 字节 > {limit}  "
+                  f"（{msg[:40]}...）", file=sys.stderr)
+        print("  修法：缩短文案，或同步调大 nc_guard_report.c 的 "
+              "NCG_TRACE_STAGE_MAX", file=sys.stderr)
+        sys.exit(1)
+
+
 def emit_table(tab_name: str, eprefix: str, items: list, base: int) -> None:
     """输出【枚举 + 密文表】。
 
@@ -281,6 +308,7 @@ def main() -> None:
     print("};")
     print()
     print("/* 阶段追踪文案（msg_id 域 0x40）*/")
+    _check_stage_len(STAGES)
     emit_table("ncg_trace_tab", "NCG_TR", STAGES, MSG_ID_BASE)
     print("/* 报告正文文案（msg_id 域 0x80）*/")
     emit_table("ncg_report_tab", "RPT", REPORT_STAGES, REPORT_MSG_BASE)

@@ -1407,9 +1407,8 @@ int ncg_head_unlock(const void *self_addr) {
      * 曾在 ncg_death_notice（.ncxh 密文段内，不能做文件 I/O）和
      * ncg_boot_init（constructor(50) 太早，FUSE 未就绪）两处都写不出来，
      * 而 U1_ENTER 实测稳定可写 —— 对齐到它。 */
-    /* 诊断（临时）：先用无参形态证明位置可达，再决定 payload 形态 */
-    ncg_trace(NCG_TR_U20_LOAD_SRC);
-    ncg_trace(NCG_TR_U20_LOAD_DELTA);
+    ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
+    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
     /* 前向声明：探针定义在文件后段（与 maps 扫描同处），这里先声明 */
     void ncg_probe_instances_fwd(const void *);
     if (ncg_resolve_self(self_addr, &base, so_path, sizeof(so_path)) != 0) {
