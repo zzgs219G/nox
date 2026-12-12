@@ -260,6 +260,44 @@ def _check_stage_len(stages, limit=255):
         sys.exit(1)
 
 
+
+def _check_table_synced(report_c, stages, eprefix, tab_name):
+    """校验 nc_guard_report.c 里的表项数与 STAGES 一致。
+
+    ⚠️ 为什么必须查（2026-12-12 实测事故，查了三轮）：
+       report.c 里的表是 gen-trace.py 的**输出副本**，靠人手粘贴。表只有
+       59 项而枚举有 64 项时，U20（idx=62/63）会被
+           if (id >= NCG_TRACE_TAB_COUNT) return;
+       静默丢弃 —— 代码在、位置对、编译通过、日志就是没有。
+
+       现象极具误导性：34 条 trace 全在，唯独缺最后加的那几条。
+       我先后怀疑过 FUSE 时机、换包没生效、密文段不能做 I/O、
+       栈缓冲越界，全都不是。
+
+       根治办法：生成期就比对「表项数 == 枚举项数」，不等就红。
+    """
+    import re as _re
+    try:
+        src = open(report_c, encoding='utf-8').read()
+    except OSError as e:
+        print(f"✗ 读不到 {report_c}: {e}", file=sys.stderr)
+        sys.exit(1)
+    m = _re.search(r'\}\s*' + tab_name + r'\[\] = \{.*?\n\};', src, _re.S)
+    if not m:
+        print(f"✗ {report_c} 里找不到 {tab_name}[]", file=sys.stderr)
+        sys.exit(1)
+    have = m.group(0).count('const uint8_t[]')
+    want = len(stages)
+    if have != want:
+        print(f"✗ {tab_name} 项数不同步: 文件里 {have} 项，STAGES 有 {want} 项",
+              file=sys.stderr)
+        print(f"  后果：idx >= {have} 的文案会被 rp_trace_by_id 静默丢弃"
+              f"（{eprefix}_* 后 {want - have} 项全哑）", file=sys.stderr)
+        print(f"  修法：python3 scripts/so-guard/gen-trace.py > /tmp/g.c，"
+              f"把两张表贴回 {report_c}", file=sys.stderr)
+        sys.exit(1)
+
+
 def emit_table(tab_name: str, eprefix: str, items: list, base: int) -> None:
     """输出【枚举 + 密文表】。
 
@@ -309,6 +347,12 @@ def main() -> None:
     print()
     print("/* 阶段追踪文案（msg_id 域 0x40）*/")
     _check_stage_len(STAGES)
+    import os as _os
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    _check_table_synced(_os.path.join(_here, 'nc_guard_report.c'),
+                        STAGES, 'NCG_TR', 'ncg_trace_tab')
+    _check_table_synced(_os.path.join(_here, 'nc_guard_report.c'),
+                        REPORT_STAGES, 'RPT', 'ncg_report_tab')
     emit_table("ncg_trace_tab", "NCG_TR", STAGES, MSG_ID_BASE)
     print("/* 报告正文文案（msg_id 域 0x80）*/")
     emit_table("ncg_report_tab", "RPT", REPORT_STAGES, REPORT_MSG_BASE)
