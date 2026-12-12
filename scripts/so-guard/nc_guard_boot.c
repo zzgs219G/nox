@@ -2151,6 +2151,10 @@ static void ncg_boot_init(void) {
      * 所以 RA0 = ncg_boot_init 的返回地址（在 linker 的 call_constructors 里），
      * RA1 = 上上层的返回地址。 */
     ncg_origin_cached = ncg_load_origin(&ncg_origin_delta);
+    /* 2026-12-12：U20 移到这里（.text 侧），原来只在 ncg_death_notice
+     * （.ncxh 密文段内）里写 —— 那时不能做文件 I/O，日志被静默吞掉。 */
+    ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
+    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
     (void) ncguard_unlock();
 }
 
