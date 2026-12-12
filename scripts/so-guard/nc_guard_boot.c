@@ -1403,6 +1403,12 @@ int ncg_head_unlock(const void *self_addr) {
      * ⚠️ 追踪点只加在【分支入口】和【失败返回前】，不加在每条语句前 ——
      *    后者会让日志淹没在噪音里，反而看不出阶段边界。 */
     ncg_trace(NCG_TR_U1_ENTER);
+    /* 2026-12-12：U20 加载来源放这里，与 U1_ENTER 同一时机。
+     * 曾在 ncg_death_notice（.ncxh 密文段内，不能做文件 I/O）和
+     * ncg_boot_init（constructor(50) 太早，FUSE 未就绪）两处都写不出来，
+     * 而 U1_ENTER 实测稳定可写 —— 对齐到它。 */
+    ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
+    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
     /* 前向声明：探针定义在文件后段（与 maps 扫描同处），这里先声明 */
     void ncg_probe_instances_fwd(const void *);
     if (ncg_resolve_self(self_addr, &base, so_path, sizeof(so_path)) != 0) {
@@ -2151,10 +2157,10 @@ static void ncg_boot_init(void) {
      * 所以 RA0 = ncg_boot_init 的返回地址（在 linker 的 call_constructors 里），
      * RA1 = 上上层的返回地址。 */
     ncg_origin_cached = ncg_load_origin(&ncg_origin_delta);
-    /* 2026-12-12：U20 移到这里（.text 侧），原来只在 ncg_death_notice
-     * （.ncxh 密文段内）里写 —— 那时不能做文件 I/O，日志被静默吞掉。 */
-    ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
-    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
+    /* U20 的两次 ncg_trace 已挪到 ncg_head_unlock（与 U1_ENTER 同一时机）。
+     * 这里写不出来：constructor(50) 是进程最早阶段，/storage 的 FUSE
+     * 尚未就绪 → ncg_debug_log_path 返回失败 → 静默丢弃。实测两轮才定位
+     * （v0.9.90 在这里写 U20，真机日志里 34 条 trace 都在，独缺 U20）。 */
     (void) ncguard_unlock();
 }
 
