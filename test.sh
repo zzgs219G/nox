@@ -1385,8 +1385,16 @@ PY
     # ⚠️ 一律调用 so-section-lock.py 自己的函数，不手抄算法。
     #    手写校验脚本踩过（2026-11-27）：硬编码 FRAG_TABLE 而真相源
     #    在 layout.h → 校验脚本自己算错，把正确的诱饵报成失败。
-    _v18mac=$(python3 - "$_V18D/v18.so" "$APK" "$LOCK" <<'PY'
+    _v18mac=$(python3 - "$_V18D/v18.so" "$APK" "$LOCK" "$_SECD" "$_SECH" "$_SECR" <<'PY'
 import sys, struct, zlib, importlib.util
+# ⚠️ 2026-12-15 修：这三行原本直接写了 shell 变量名 _SECD/_SECH/_SECR，
+#    而这是 <<'PY'（单引号 heredoc）—— shell 不展开，Python 当标识符
+#    → NameError: name '_SECD' is not defined（`bait_heads` 那行的列表
+#    推导式里用到）。改了但没人发现：Traceback 只打到 stderr，
+#    而 `$(...)` 捕的是 stdout → 结果为空 → 下一行 `[ -z "$_v18mac" ]`
+#    判成"通过" → **V18c 恒绿**（假绿，2026-12-15 才发现）。
+#    现在按 sys.argv 传（与其他 heredoc 段一致）。
+real = {sys.argv[4], sys.argv[5], sys.argv[6]}
 spec = importlib.util.spec_from_file_location('lk', sys.argv[3])
 lk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lk)
@@ -1403,7 +1411,7 @@ checked = 0
 #    这里只验「每个诱饵槽的 HMAC 都自洽」，不关心它属于哪一组 ——
 #    配对关系由锁箱器保证，测试只需确认没有自相矛盾的槽存在。
 bait_slots = [n for n in S if n != '.ncks' and len(S[n]) == 112]
-bait_heads = [n for n in S if n not in (_SECD, _SECH, _SECR)
+bait_heads = [n for n in S if n not in real
               and len(S[n]) > 512]
 i = 0
 for sn in bait_slots:

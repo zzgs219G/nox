@@ -760,17 +760,49 @@ static void ncg_rc4(const uint8_t *key, size_t keylen,
  * 但 Amice 的 native call 参数宽度推断在某些路径上按 32 处理——
  * 显式用 uint64_t 让两侧都无歧义。 */
 __attribute__((section(NC_SEC_HEAD), used, retain, noinline))
-static int ncg_page_has_writable_neighbor(const char *so_path, uint64_t addr,
-                                          uint64_t len, uint64_t page) {
-    /* 思路：镜像基址必定页对齐，所以「运行期地址所在页」减去基址后，
-     * 与「链接期地址所在页」是同一页。因此只要把所有段的 sh_addr 按页
-     * 分组，找出 addr 落在哪一组，再看该组里有没有 SHF_WRITE 的段即可。
+static int ncg_page_has_writable_neighbor(const char *so_path, uint64_t sh_addr,
+                                          uint64_t page) {
+    /* 判据：`sh_addr`（**链接期**地址，调用方正在解的那一段）所在的 4K
+     * 页里，有没有【别的】SHF_WRITE 段。
      *
-     * 但 addr 是运行期地址、sh_addr 是链接期地址，两者的页号可能差一个
-     * 常数（基址页号）。为回避这个未知量，改用【相对位置】判断：
-     *   对每个候选段 X（非当前段），若 X 与本段的链接期距离
-     *   |X.sh_addr - 本段.sh_addr| 使得两者覆盖的页区间相交，则同页。
-     * 这只需要段表，不需要基址。 */
+     * 有 → 这一页不能设成只读（否则同页的可写段也变只读 → 之后写就
+     *       SIGSEGV）。没有 → 设只读（最小权限）。
+     *
+     * ═══ 为什么参数是 sh_addr（链接期），不是运行期地址 ═══
+     *
+     * 旧签名是「(so_path, addr, len, page)」，其中 addr 是**运行期**地址，
+     * 而本函数要与段表的 `sh_addr`（**链接期**）比 —— 两者差一个 base。
+     * 旧实现为回避 base，就**反推「当前段是谁」**：
+     *
+     *     对每个段假设它是当前段 → base = addr - sh_addr →
+     *     验 `addr 落在它范围内 && base % page == 0` → **取第一个通过者**
+     *
+     * ⚠️⚠️ 这是一个**歧义**：只要「页内偏移相同」，多个段就都能通过。
+     * 2026-12-15 真机（Redmi / Android 17）撞上了：
+     *
+     *     .ncxr               addr=0x195238  页内偏移 0x238
+     *     .note.android.ident addr=0x000238  页内偏移 0x238  ← 同一个！
+     *
+     * 于是 .note.android.ident（第一 PT_LOAD 的 NOTE 段，周围没有可写邻居）
+     * 被当成「当前段」→ found=0 → 把 .ncxr 那页设成**只读** →
+     * 同页的 **.ncxhr（master 密钥，32 B）也变只读** → 之后「用后即毁」
+     * 抹 master 时 **SIGSEGV**（pc 在 .text 的清零循环，SEGV_ACCERR 写）。
+     *
+     * 为什么之前没事：`.ncxr` 的页内偏移每版都变（它跟在 .ncx 后面）。
+     * 上一版是 0xb150（偏移 0x150）→ 不撞 → 侥幸通过；这版凑成 0x238 → 崩。
+     *
+     * ═══ 修法 ═══
+     *
+     * **不再猜「当前段是谁」**：调用方（ncg_decrypt_one_seg）手里就有
+     * `segs[0].addr`（它正在解的那一段的链接期地址）→ 直接传进来。
+     * 于是两边都是链接期地址，坐标系一致，判据回到本来的形状。
+     *
+     * ⚠️ 中间我试过两个错方案（都实测被打回，记在这里免得下次再走）：
+     *   ① 用 `addr & ~(page-1)` 与 `sh_addr & ~(page-1)` 比
+     *      → 差 base，永远比不中 → found 恒 0 → 又崩（V7 打红）
+     *   ② 用「页内偏移」比 → 页内偏移相等 ≠ 同一页 → 同样错
+     * 教训：**这一页的判定必须只用同一个坐标系**。
+     */
     int fd = open(so_path, O_RDONLY);
     if (fd < 0) return 1;                    /* 保守：放宽权限，不误伤 */
     uint8_t cls;
@@ -789,37 +821,17 @@ static int ncg_page_has_writable_neighbor(const char *so_path, uint64_t addr,
     }
     close(fd);
 
-    /* 找出当前段：运行期地址与 sh_addr 的差就是基址，同一镜像里所有段
-     * 共用同一个基址。故 base = addr - 当前段.sh_addr，但我们不知道
-     * 当前段是哪个。改为：对每个段假设它是当前段，算出 base，再验证
-     * 该 base 是否让 addr 落在它的范围内。只有一个段会验证通过。 */
-    const ncg_shdr_t *cur = NULL;
-    for (int i = 0; i < shnum; i++) {
-        if ((shs[i].flags & SHF_ALLOC) == 0) continue;
-        if ((shs[i].flags & SHF_WRITE) != 0) continue;   /* 当前段是只读的 */
-        if (shs[i].addr == 0 || shs[i].size == 0) continue;
-        uintptr_t base = addr - (uintptr_t)shs[i].addr;
-        if (addr >= base + shs[i].addr
-            && addr + len <= base + shs[i].addr + shs[i].size
-            && base % page == 0) {
-            cur = &shs[i];
-            break;
-        }
-    }
-    if (!cur) { free(shs); return 1; }
-
-    /* 与当前段页区间相交的其它段里，有可写的吗 */
-    uintptr_t clo = (uintptr_t)cur->addr & ~(page - 1);
-    uintptr_t chi = (((uintptr_t)cur->addr + cur->size - 1) & ~(page - 1)) + page;
+    const uint64_t cur_page = sh_addr & ~(page - 1);
     int found = 0;
     for (int i = 0; i < shnum; i++) {
-        if (&shs[i] == cur) continue;
         if ((shs[i].flags & SHF_ALLOC) == 0) continue;
         if ((shs[i].flags & SHF_WRITE) == 0) continue;
         if (shs[i].size == 0) continue;
-        uintptr_t wlo = (uintptr_t)shs[i].addr & ~(page - 1);
-        uintptr_t whi = (((uintptr_t)shs[i].addr + shs[i].size - 1) & ~(page - 1)) + page;
-        if (wlo < chi && clo < whi) { found = 1; break; }
+        uint64_t wlo = shs[i].addr & ~(page - 1);
+        uint64_t whi = ((shs[i].addr + shs[i].size - 1) & ~(page - 1)) + page;
+        if (whi <= cur_page || cur_page + page <= wlo) continue;  /* 不同页 */
+        found = 1;
+        break;
     }
     free(shs);
     return found;
@@ -1328,8 +1340,8 @@ static int ncg_decrypt_one_seg(const void *base,
                 /* 数据段：同页若含 .data/.bss（原始权限可写），保持 RW，
                  * 否则会误伤。判据：检查覆盖该段的整页范围内，
                  * 是否有其它段要求 SHF_WRITE。 */
-                if (ncg_page_has_writable_neighbor(so_path, (uintptr_t)tgt,
-                                                   len, ps)) {
+                if (ncg_page_has_writable_neighbor(so_path,
+                                                   segs[0].addr, ps)) {
                     prot |= PROT_WRITE;
                 }
             }
