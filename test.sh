@@ -1894,5 +1894,45 @@ else
     fi
 fi
 
+# ── V22 生产宏 NCG_PATH_STRICT 两个构建入口都要定义（2026-12-16）──────
+#
+# CNB issue #1 第 2 条：`NCG_PATH_STRICT` 是「反多开/路径伪造」那份规则表的
+# 编译期开关 —— **不定义就是整段编译掉**（`nc_guard_boot.c`:
+#     #if !defined(NCG_PATH_STRICT)
+#         for (i=0;i<8;i++) fault[i]=0;
+#         return;                    ← 整个白名单/黑名单在编译期消失
+#     #endif
+# ）
+# 此前只有消费方 artifact-pipeline 的 lib-ndk.sh 定义了它；
+# 本仓库的两个构建入口（nox CLI 的 CFLAGS_BASE + make-zip-lib.sh 的 CFLAGS）
+# 都没有 → **独立分发版 / nox 自测出的产物里那份防护是空的，且完全静默**。
+# 与 `.comment` 「连续三个月零生效」（§3.3）同一个形态。
+#
+# 判据：两个构建入口的**代码行**（去注释后）里必须有 -DNCG_PATH_STRICT。
+echo "── V22 生产宏 NCG_PATH_STRICT（两个构建入口都要有）──"
+_V22_BAD=""
+if [ -f "$ROOT/nox" ]; then
+    # 去注释行（# 开头 或 行内 # 之后的注释）再查
+    _nox_code=$(grep -vE '^[[:space:]]*#' "$ROOT/nox")
+    echo "$_nox_code" | grep -q -- "-DNCG_PATH_STRICT" \
+        || _V22_BAD="$_V22_BAD nox缺-DNCG_PATH_STRICT"
+else
+    _V22_BAD="$_V22_BAD nox脚本不存在"
+fi
+if [ -f "$ROOT/scripts/make-zip-lib.sh" ]; then
+    _mk2=$(grep -vE '^[[:space:]]*#' "$ROOT/scripts/make-zip-lib.sh")
+    echo "$_mk2" | grep -q -- "-DNCG_PATH_STRICT" \
+        || _V22_BAD="$_V22_BAD make-zip-lib.sh缺-DNCG_PATH_STRICT"
+else
+    skip "V22 静态库形态无 make-zip-lib.sh（只查 nox CLI 那一处）"
+fi
+if [ -z "$_V22_BAD" ]; then
+    ok "V22 两个构建入口都定义了 -DNCG_PATH_STRICT"
+else
+    bad "V22 生产宏 NCG_PATH_STRICT 缺失:$_V22_BAD"
+    echo "     → 不定义 = 反多开规则表在编译期被整段删掉（静默失防）" >&2
+    echo "     → 修：nox 的 CFLAGS_BASE + make-zip-lib.sh 的 CFLAGS 都加 -DNCG_PATH_STRICT" >&2
+fi
+
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="

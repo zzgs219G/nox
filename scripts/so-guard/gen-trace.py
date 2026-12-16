@@ -129,6 +129,19 @@ STAGES = [
     ("U19_SELF_BASE", "U19 本实例 dladdr 基址低32位"),
     ("U20_LOAD_SRC", "U20 nc 加载来源（needed=so依赖带起 / direct=Java主动）"),
     ("U20_LOAD_DELTA", "U20 判据原始值（needed≈0x188 / direct≈0xbb88）"),
+    # ⚠️ 2026-12-16 加（CNB issue #1 第 3 条）：
+    #    这两个原来走 __android_log_print 的**明文格式串**
+    #      "PROBE lines=%d inodes=%d self=%08lx"
+    #      "PROBE range[%d]=%08lx-%08lx"
+    #    → strings libnc.so | grep PROBE 一条命令就有：
+    #      「在数映射份数 + 阈值 0x1000」。按 §0.5 的判据不合格。
+    #    改走密文表（与 U1~U20 同一机制）。
+    ("PROBE_SUM", "P 进程映射探测（lines/inodes/self）"),
+    ("PROBE_RANGE", "P 映射区间（起-止，按起始地址成组数实例）"),
+    # 「needed/direct/unknown」也是明文 —— 同上，改走密文表。
+    ("LOAD_ORIGIN_NEEDED", "加载来源: so 依赖带起(needed)"),
+    ("LOAD_ORIGIN_DIRECT", "加载来源: Java 主动加载(direct)"),
+    ("LOAD_ORIGIN_UNKNOWN", "加载来源: 未知(unknown)"),
 ]
 
 

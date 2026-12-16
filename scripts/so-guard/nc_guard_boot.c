@@ -116,25 +116,29 @@ extern int __android_log_print(int prio, const char *tag, const char *fmt, ...)
  *   判据可能失效 —— 那时日志会打出实际差值，能立刻看出。
  *   所以日志里**同时打原始差值**，不只打结论。
  *
- * 返回：1 = 由别的 so 的 DT_NEEDED 拉起；0 = 直接加载（Java/其它）；
- *       -1 = 取不到（优化掉/无帧）→ 如实标记 unknown。 */
-static const char *ncg_load_origin(uintptr_t *delta_out) {
+ * 返回（⚠️ 2026-12-16 改：原来是返回字符串 "needed"/"direct" 的 const char*，
+ *       那三个字面量会进 .rodata —— CNB issue #1 第 3 条指出它同样违反
+ *       §0.5。改成返回状态码，调用点按状态选 NCG_TR_LOAD_ORIGIN_* 的密文 id）：
+ *        1  = 由别的 so 的 DT_NEEDED 拉起（needed）
+ *        0  = 直接加载（Java/其它）（direct）
+ *       -1  = 取不到（优化掉/无帧）→ unknown */
+static int ncg_load_origin(uintptr_t *delta_out) {
     void *ra0 = __builtin_return_address(0);
     void *ra1 = __builtin_return_address(1);
     uintptr_t d0 = ((uintptr_t)ra0) & 0x0000FFFFFFFFFFFFULL;
     uintptr_t d1 = ((uintptr_t)ra1) & 0x0000FFFFFFFFFFFFULL;
     if (d0 == 0 || d1 == 0 || d1 < d0) {
         if (delta_out) *delta_out = 0;
-        return NULL;
+        return -1;
     }
     if (delta_out) *delta_out = d1 - d0;
-    return (d1 - d0) < 0x1000 ? "needed" : "direct";
+    return (d1 - d0) < 0x1000 ? 1 : 0;
 }
 
 /* ⚠️ 采样必须在【constructor 里】做，不能在 ncg_death_notice 里 ——
  *    后者被 ncguard_unlock 调用，栈上已经多了 ncg_boot_init / ncguard_unlock
  *    两层，__builtin_return_address(0/1) 拿到的是那两层，不是 linker。 */
-static const char *ncg_origin_cached = NULL;
+static int ncg_origin_cached = -1;   /* -1 unknown / 0 direct / 1 needed */
 static uintptr_t ncg_origin_delta = 0;
 
 /* ⚠️ 2026-12-11 重写：原实现手拼字符串 + 直接 __android_log_print
@@ -159,7 +163,9 @@ static void ncg_death_notice(int rc) {
     if (__android_log_print)
         __android_log_print(4 /* ANDROID_LOG_ERROR */, "nc", "rc=%d", rc);
     ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
-    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
+    ncg_trace(ncg_origin_cached == 1 ? NCG_TR_LOAD_ORIGIN_NEEDED
+               : ncg_origin_cached == 0 ? NCG_TR_LOAD_ORIGIN_DIRECT
+                                        : NCG_TR_LOAD_ORIGIN_UNKNOWN);
 }
 #else
 static void ncg_death_notice(int rc) { (void)rc; }
@@ -590,7 +596,13 @@ int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
     int fd = open(_mp, O_RDONLY);
     if (fd < 0) return -1;
 
-    static char buf[512];
+    /* ⚠️ 2026-12-16 修：原来这里是 `static char buf[512]`（文件作用域
+     * → 进 .bss）。三个这样的 buf = +1.5KB 的 .bss → **踩 K-10 / K-01**：
+     * .bss 变大 → .ncxhr/.ncxr 与 .bss 的页面归属变 →
+     * ncg_page_has_writable_neighbor 判定变 → SIGILL，而崩溃点完全不
+     * 指向"多了一个数组"。K-10 的修法就是【放栈上】。
+     * 512B 很小（本函数已有 char line[600] 在栈上），改栈上零风险。 */
+    char buf[512];
     char line[600];
     size_t ll = 0;
     ssize_t n;
@@ -1420,7 +1432,9 @@ int ncg_head_unlock(const void *self_addr) {
      * ncg_boot_init（constructor(50) 太早，FUSE 未就绪）两处都写不出来，
      * 而 U1_ENTER 实测稳定可写 —— 对齐到它。 */
     ncg_trace_i(NCG_TR_U20_LOAD_DELTA, (long long)ncg_origin_delta);
-    ncg_trace_s(NCG_TR_U20_LOAD_SRC, ncg_origin_cached ? ncg_origin_cached : "unknown");
+    ncg_trace(ncg_origin_cached == 1 ? NCG_TR_LOAD_ORIGIN_NEEDED
+               : ncg_origin_cached == 0 ? NCG_TR_LOAD_ORIGIN_DIRECT
+                                        : NCG_TR_LOAD_ORIGIN_UNKNOWN);
     /* 前向声明：探针定义在文件后段（与 maps 扫描同处），这里先声明 */
     void ncg_probe_instances_fwd(const void *);
     if (ncg_resolve_self(self_addr, &base, so_path, sizeof(so_path)) != 0) {
@@ -2334,7 +2348,13 @@ void ncg_probe_instances_fwd(const void *self_base) {
     int fd = open(mp, O_RDONLY);
     if (fd < 0) return;
 
-    static char buf[512];
+    /* ⚠️ 2026-12-16 修：原来这里是 `static char buf[512]`（文件作用域
+     * → 进 .bss）。三个这样的 buf = +1.5KB 的 .bss → **踩 K-10 / K-01**：
+     * .bss 变大 → .ncxhr/.ncxr 与 .bss 的页面归属变 →
+     * ncg_page_has_writable_neighbor 判定变 → SIGILL，而崩溃点完全不
+     * 指向"多了一个数组"。K-10 的修法就是【放栈上】。
+     * 512B 很小（本函数已有 char line[600] 在栈上），改栈上零风险。 */
+    char buf[512];
     char line[600];
     size_t ll = 0;
     ssize_t n;
@@ -2432,23 +2452,42 @@ void ncg_probe_instances_fwd(const void *self_base) {
     ncg_trace_i(NCG_TR_U19_SELF_BASE,
                 (long long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
 
-    /* ⚠️ 同时打 logcat（2026-12-11）：首次实测发现日志文件里没出现这三行，
-     * 原因待查（可能是 ncg_debug_log_path 在构造早期返回失败）。
-     * logcat 走 /dev/log socket，不依赖 FUSE，构造早期必然可用
-     * （见 ncg_death_notice 的同款理由）。诊断数据必须拿到，不能靠猜。 */
-    if (__android_log_print) {
-        __android_log_print(4, "nc",
-            "PROBE lines=%d inodes=%d self=%08lx",
-            lines, nino,
-            (unsigned long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
+    /* ⚠️ 2026-12-16 修（CNB issue #1 第 3 条）：这两条原来走
+     * `__android_log_print` 的**明文格式串**：
+     *      "PROBE lines=%d inodes=%d self=%08lx"
+     *      "PROBE range[%d]=%08lx-%08lx"
+     * → `strings libnc.so | grep PROBE` 一条命令即可看出
+     *   「在数映射份数 + 阈值 0x1000」= 把我们自己的探测意图送出去。
+     *   按 AGENTS §0.5 的判据（写下字符串就问 strings 能不能搜到）不合格。
+     *
+     * 改走密文表（与 U1~U20 同一机制）：
+     *   NCG_TR_PROBE_SUM   = 一条汇总行（payload 里放 lines/inodes/self）
+     *   NCG_TR_PROBE_RANGE = 每个映射区间一条（payload 里放 k/起/止）
+     * 走 ncg_trace_s / ncg_trace_i → 写 ncguard_log.md（FUSE 就绪后）
+     * + logcat（不依赖 FUSE）。
+     *
+     * ⚠️ 为什么还保留 logcat 这一路：首次实测（2026-12-11）发现日志文件里
+     *    没出现这三行，原因是 ncg_debug_log_path 在构造早期可能失败；
+     *    而 logcat 走 /dev/log socket，构造早期必然可用。
+     *    诊断数据必须拿到，不能靠猜 —— 密文化下这条路仍然通
+     *    （rp_trace_by_id → rp_trace_line → 里面就有 logcat 分支）。 */
+    {
+        char pb[96];
+        snprintf(pb, sizeof(pb), "lines=%d inodes=%d self=%08lx",
+                 lines, nino,
+                 (unsigned long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
+        ncg_trace_s(NCG_TR_PROBE_SUM, pb);
         /* 逐行打印映射区间：靠【起始地址成组】数出真实实例数。
          * 同一实例的各段起始地址落在连续的一小段范围内（base ~ base+0x130000），
          * 不同实例的 base 相差很远（实测 0x76aaf000 vs 0xf4c1c000）。
          * 只打行数看不出是几份 —— 5→13 是「多 8 行」，8 不能被 5 整除，
          * 说明不止 1 份额外实例。必须打印地址才能数清。 */
-        for (int k = 0; k < nrange && k < 32; k++)
-            __android_log_print(4, "nc", "PROBE range[%d]=%08lx-%08lx",
-                                k, rstart[k], rend[k]);
+        for (int k = 0; k < nrange && k < 32; k++) {
+            char rb[64];
+            snprintf(rb, sizeof(rb), "k=%d %08lx-%08lx",
+                     k, rstart[k], rend[k]);
+            ncg_trace_s(NCG_TR_PROBE_RANGE, rb);
+        }
     }
 }
 
@@ -2491,7 +2530,13 @@ int ncg_scan_maps_for_base_apk(const char *maps_path,
     /* maps 可能上百 KB，按块读，逐行拼装。
      * buf 只是【读块】，line 才累积一行 —— 换行符跨块时 ll 继续累积，
      * 所以 buf 小于 line 不影响正确性。 */
-    static char buf[512];
+    /* ⚠️ 2026-12-16 修：原来这里是 `static char buf[512]`（文件作用域
+     * → 进 .bss）。三个这样的 buf = +1.5KB 的 .bss → **踩 K-10 / K-01**：
+     * .bss 变大 → .ncxhr/.ncxr 与 .bss 的页面归属变 →
+     * ncg_page_has_writable_neighbor 判定变 → SIGILL，而崩溃点完全不
+     * 指向"多了一个数组"。K-10 的修法就是【放栈上】。
+     * 512B 很小（本函数已有 char line[600] 在栈上），改栈上零风险。 */
+    char buf[512];
     char line[600];
     size_t ll = 0;
     ssize_t n;

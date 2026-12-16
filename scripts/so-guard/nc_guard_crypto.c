@@ -646,7 +646,7 @@ void ncg_ctr_xor(const uint8_t k[16], uint8_t dom,
  * `ncg_ctr_xor` 是【整段原地】解密：counter 从 0 起，长度 = 整个缓冲区。
  * 而字符串段（.ncxs）的用法是「从段里某一条字符串开始解 N 字节」：
  *
- *     .ncxs: [串A ][串B ][串C ]...
+ *     .ncxs: [串A\x00][串B\x00][串C\x00]...
  *     ncguard_str(串B, buf, cap) → 要从 counter = offsetof(串B) 起算
  *
  * 若 counter 从 0 起算，解出来的 keystream 与锁箱期加密时用的不一致

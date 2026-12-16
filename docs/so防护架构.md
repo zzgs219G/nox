@@ -118,17 +118,22 @@ llvm-nm -S --defined-only libnox.a | grep -E 'ncg_(boot_key|derive_k_so)$'
 
 ### 0.5 怎么验证现状（不用反汇编）
 
-**自检报告默认不存在** —— 2026-11-19 起它是**编译期开关**
-（`-DNCGUARD_DEBUG_REPORT`），release 构建里 `ncg_debug_log_path()`
-整段被编译掉，`strings` 搜不到 `xixin_debug` / `NCG_REPORT_PATH`。
+⚠️ **2026-11-24 已反转 —— 本节旧版（说报告是编译期开关）已作废。**
+**自检报告无条件进生产包**（`-DNCGUARD_DEBUG_REPORT` 编译期开关已拆除）。
+理由（用户决策）：开源阶段**可维护性优先** —— 闪退时零日志连自己人都查不到，
+而「重打一个 DEBUG_REPORT=1 的包」对线上问题没用。
 
-要跑带报告的调试包：
+**唯一开关是运行期哨兵**（`touch` 一下下次启动写报告）：
 
 ```bash
-DEBUG_REPORT=1 python3 scripts/trigger_build.py app.apk --sigcheck --vmp
 adb shell 'touch /storage/emulated/0/xixin_debug'
 # 报告 → /storage/emulated/0/Android/data/<包名>/files/ncguard_log.md
 ```
+
+哨兵名 / 环境变量名 / 日志路径都走**密文表**（`nc_guard_paths.c`）→
+`strings libnc.so | grep -i xixin` 仍然零命中（**密文化的结果，不是代码不存在**）。
+`DEBUG_REPORT=1` 参数保留兼容但已无作用。
+详见 `AGENTS.md` §0.5 与 `docs/踩坑记录.md` K-12。
 
 它会直接告诉你：解锁成功没、几套 VMP、每段多大、有没有解密、
 解释器可不可执行。**比读本文档可靠。**
@@ -912,7 +917,7 @@ bundle NDK 校验）在下面的 `if` 里，删了分支将来恢复时会漏掉
 + N 组随机名段     = 诱饵（与真段同构，默认 2 组）
 ```
 
-**产物里实际有多少段**：`9 段基础 + 2 组诱饵 ×3 = 15 段`（默认配置）。
+**产物里实际有多少段**：`9 段基础 + 2 组诱饵 ×4 = 17 段`（默认配置）。
 诱饵每组占 4 段（`.ncxN`/`.ncxhN`/`.ncksN`/`.ncxhrN`），锁箱后名字全部
 随机化。**看到 3 个同尺寸的 `.ncx` 级段是正常的，不是 bug**，详见
 `诱饵机制.md`。
@@ -1082,8 +1087,8 @@ boot_key = HKDF(ikm, SALT, "nc-boot-v1")
 
 ### 15.9 怎么验证（不需要反汇编）
 
-产物里有自检报告（`nc_guard_report.c`）—— **但只在调试构建里**
-（构建期 `-DNCGUARD_DEBUG_REPORT`，见 §0.5）。运行期开关是
+产物里有自检报告（`nc_guard_report.c`）—— **无条件进生产包**（2026-11-24 起；
+旧的 `-DNCGUARD_DEBUG_REPORT` 编译期开关已拆除，见 §0.5）。运行期开关是
 `/storage/emulated/0/xixin_debug`：
 
 ```

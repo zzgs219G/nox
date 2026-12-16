@@ -39,6 +39,7 @@ OUT="dist/nox-${VER}.zip"
 #   -DNC_GUARD_SECTIONED       启用段标记（不加则 __attribute__((section)) 不生效）
 CFLAGS="-fPIC -fvisibility=hidden -fno-ident -Oz \
         -ffunction-sections -fdata-sections -DNC_GUARD_SECTIONED \
+        -DNCG_PATH_STRICT \
         -I$GUARD"
 
 # ── Amice 混淆（2026-11-06，用户要求）────────────────────────────────

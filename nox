@@ -137,6 +137,13 @@ CFLAGS_BASE = [
     '-fno-ident',
     '-ffunction-sections', '-fdata-sections',
     '-DNC_GUARD_SECTIONED',
+    # ⚠️ 2026-12-16 加（CNB issue #1 第 2 条）：`NCG_PATH_STRICT` 是
+    #    「反多开/路径伪造」那份规则表的编译期开关 —— **不定义就是整段编译掉**
+    #    （nc_guard_boot.c 的 `#if !defined(NCG_PATH_STRICT) ... return;`）。
+    #    此前只有消费方 artifact-pipeline 的 lib-ndk.sh 里定义了它，
+    #    本仓库的两个构建入口（这里 + make-zip-lib.sh）都没有 →
+    #    独立分发版 / nox 自测出的产物里那份防护是空的，且完全静默。
+    '-DNCG_PATH_STRICT',
 ]
 
 LDFLAGS_BASE = [

@@ -279,6 +279,15 @@ typedef enum {
      * 明文会进 .rodata，且绕过了 gen-trace.py 的密文化）。 */
     NCG_TR_U20_LOAD_SRC,
     NCG_TR_U20_LOAD_DELTA,
+    /* 2026-12-16：PROBE 的两条原来走 __android_log_print 明文格式串
+     * （"PROBE lines=%d..." / "PROBE range[%d]=..."），strings 可搜到 →
+     * 改用密文表（enums 与 ncg_trace_tab 同一列表生成）。 */
+    NCG_TR_PROBE_SUM,
+    NCG_TR_PROBE_RANGE,
+    /* 「needed/direct/unknown」同理（原来 ncg_load_origin 返回字面量）。 */
+    NCG_TR_LOAD_ORIGIN_NEEDED,
+    NCG_TR_LOAD_ORIGIN_DIRECT,
+    NCG_TR_LOAD_ORIGIN_UNKNOWN,
 } ncg_tr;
 
 /* RPT 文案 ID（顺序与 ncg_report_tab 表一致，同一列表生成）*/
