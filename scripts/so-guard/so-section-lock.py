@@ -2144,11 +2144,20 @@ def strip_meta(so_path: str, out_path: str) -> int:
     if still:
         print('❌ 清理后仍存在: %s（objcopy 行为异常）' % ', '.join(still), file=sys.stderr)
         return 1
+    # ⚠️ 2026-12-17：只校验 sh_addr（**不**校验 sh_offset）。
+    #    锁箱契约写在槽里的是链接期 sh_addr（运行期基址计算靠它），
+    #    sh_offset 只是文件内的存放位置 —— GNU objcopy 2.40 删段后会把
+    #    后续段的文件偏移往前挪（实测 .ncxhr off 0x483e0→0x463e0，
+    #    addr 一字未动），那不影响任何运行期行为。
+    #    原来连 sh_offset 一起比 → 在这种 objcopy 上必定「清理失败」
+    #    （本机 binutils 2.40 实测；CI ubuntu-latest 同款）。
+    #    历史注释那句「实测不改任何 sh_addr/sh_offset」只对 llvm-objcopy 成立。
     for name in (SECTION_NAME, HEAD_NAME, SLOT_NAME, STUB_SLOT, HEAD_RO_NAME):
         b, a = elf.find(name), after.find(name)
-        if b and a and (b['addr'] != a['addr'] or b['offset'] != a['offset']):
+        if b and a and b['addr'] != a['addr']:
             print('❌ 段 %s 地址被 objcopy 改动（锁箱契约破坏）: '
-                  'addr 0x%x→0x%x' % (name, b['addr'], a['addr']), file=sys.stderr)
+                  'addr 0x%x→0x%x'
+                  % (name, b['addr'], a['addr']), file=sys.stderr)
             return 1
 
     print('   元数据清理: 已删 %s（%s）'

@@ -123,12 +123,30 @@ extern int __android_log_print(int prio, const char *tag, const char *fmt, ...)
  *        1  = 由别的 so 的 DT_NEEDED 拉起（needed）
  *        0  = 直接加载（Java/其它）（direct）
  *       -1  = 取不到（优化掉/无帧）→ unknown */
+/* ⚠️ 2026-12-17（CNB issue #1 复核）：原来这里是**两个**
+ *    `__builtin_return_address(0/1)`。这条路会崩：
+ *    · 本函数 static → clang -Oz 把它内联进 ncg_boot_init；
+ *    · 内联后 RA(1) 映射成「读 *(rbp) 再解引用 *(that+8)」（见反汇编），
+ *      而宿主 glibc 上 *(rbp) 是 2（帧链到 linker 就断了）
+ *      → 读 0x2+8 = 0xa → **SIGSEGV**；
+ *    · 宿主实测（clang 14，-Oz）：**dlopen 即崩**，V6/V7/V12a/V15/V17 全红
+ *      （V8/V9 是副作用），而 -O0（不内联）正常。
+ *    ⚠️ 光加 noinline、或光加「值是否像地址」的闸门都不够 ——
+ *    编译器在生成代码里就已经把那个解引用做了（实测）。
+ *    所以改成：**自己读 rbp 链**，链断（0x2 / 0x0）就如实 unknown(-1)，
+ *    一个非法地址都不解引用。
+ *    真机上 bionic 的 call_constructors 有合法帧，原判据（0x1000 阈值）不变。 */
+__attribute__((noinline))
 static int ncg_load_origin(uintptr_t *delta_out) {
-    void *ra0 = __builtin_return_address(0);
-    void *ra1 = __builtin_return_address(1);
+    uintptr_t *fa = (uintptr_t *)__builtin_frame_address(0);
+    void *ra0 = (void *)fa[1];                       /* 本函数的返回地址 */
+    uintptr_t *up = (uintptr_t *)fa[0];              /* 上一层的帧 */
+    void *ra1 = 0;
+    if ((uintptr_t)up >= 0x10000 && ((uintptr_t)up & 7) == 0)
+        ra1 = (void *)up[1];
     uintptr_t d0 = ((uintptr_t)ra0) & 0x0000FFFFFFFFFFFFULL;
     uintptr_t d1 = ((uintptr_t)ra1) & 0x0000FFFFFFFFFFFFULL;
-    if (d0 == 0 || d1 == 0 || d1 < d0) {
+    if (d0 < 0x1000 || d1 < 0x1000 || d1 < d0) {
         if (delta_out) *delta_out = 0;
         return -1;
     }
