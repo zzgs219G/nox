@@ -588,11 +588,16 @@ if [ -f l2.so ]; then
             bad "V8 元数据残留（eh_frame=$n_eh comment=$n_cm clang=$n_fp）"
         fi
         # 锁箱契约不可被破坏：六个段地址必须与清理前一致
+        # ⚠️ 2026-12-16（issue 复核 #3）：报错要带 **addr 和 sh_offset 两个值**
+        #    —— 上一版只打 addr，出现过 `addr 0x493d0→0x493d0`（两边一样，
+        #    实际差在 sh_offset），看起来像"明明没变为什么红"。
         _bad_addr=""
         for _s in "$_SECD" "$_SECH" "$_SECR" "$_SECHR" "$_SECSLOT" "$_SECSTUB" .text; do
-            _a=$(readelf -SW l2.so 2>/dev/null | awk -v n="$_s" '$2==n{print $4}')
-            _b=$(readelf -SW "$ZA/clean.so" 2>/dev/null | awk -v n="$_s" '$2==n{print $4}')
-            [ -n "$_a" ] && [ "$_a" != "$_b" ] && _bad_addr="$_bad_addr $_s"
+            # readelf -SW 列：Name(1) Type(2) Address(3) Off(4) Size(5) ...
+            _ra=$(readelf -SW l2.so 2>/dev/null | awk -v n="$_s" '$2==n{print $3" "$4}')
+            _rb=$(readelf -SW "$ZA/clean.so" 2>/dev/null | awk -v n="$_s" '$2==n{print $3" "$4}')
+            [ -n "$_ra" ] && [ "$_ra" != "$_rb" ] && \
+                _bad_addr="$_bad_addr $_s(addr/off: $_ra → $_rb)"
         done
         if [ -z "$_bad_addr" ]; then
             ok "V8 清理后段地址全部不变（锁箱契约完好）"
@@ -1941,9 +1946,11 @@ fi
 #    变量覆盖、或被条件分支跳过），V22 照样绿。
 #
 # 产物侧判据（issue 实测过，本脚本复现）：
-#     有宏 → ncg_apk_path_fault ≈ 0xa4 字节，且两个 .rodata 符号
-#            ncg_apk_path_fault.kEnc / .kRules 存在
-#     无宏 → ncg_apk_path_fault ≈ 0x12 字节，kEnc/kRules 彻底消失
+#     有宏 → ncg_apk_path_fault 明显变大（>64 B —— 本断言用的阈值），
+#            且两个 .rodata 符号 ncg_apk_path_fault.kEnc / .kRules 存在
+#     无宏 → 函数缩回十几到二十几字节，kEnc/kRules 彻底消失
+# ⚠️ 别抄字节数：它随 clang 版本变（clang 21 实测 220/28 B，
+#    clang 14 实测 220/18 B）。判据用「>64 B + 两符号在位」才稳。
 # 所以「编译时带上 -DNCG_PATH_STRICT 后，那两个符号还在」= 宏真的生效。
 echo "── V22b 产物侧：带 -DNCG_PATH_STRICT 编出来，规则表还在吗 ──"
 if [ "$HAS_SRC" != "1" ]; then

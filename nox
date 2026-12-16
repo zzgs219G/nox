@@ -583,7 +583,12 @@ def main():
         p.add_argument('-o', '--output', required=True, help='输出 .so 路径')
         p.add_argument('--abi', choices=['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'],
                        help='目标 ABI（需 ANDROID_NDK_HOME；不给则用系统 clang）')
-        p.add_argument('--link', help='额外的链接参数，如 "-llog"')
+        p.add_argument('--link',
+                       help='额外的链接参数，如 "-llog"。'
+                            '⚠️ 不传 -llog 时 __android_log_print 是 weak 未定义 → '
+                            '运行期解析不到则【logcat 那一路排障日志静默消失】'
+                            '（文件通道仍写）。消费方 artifact-pipeline 的 lib-ndk.sh '
+                            '有 LOCAL_LDLIBS := -llog，所以那边不用管')
         p.add_argument('--no-version-script', action='store_true',
                        help='不生成 version script（调试用；生产不要加）')
 

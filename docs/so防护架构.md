@@ -1095,6 +1095,13 @@ boot_key = HKDF(ikm, SALT, "nc-boot-v1")
 /storage/emulated/0/Android/data/<包名>/files/ncguard_log.md
 ```
 
+**两条通道**（2026-12-16 起）：
+1. 文件 `ncguard_log.md`（需要哨兵 / 目录可写）
+2. **logcat**（`[NCG-TRACE] …`，构造早期 FUSE 没就绪时唯一能拿到的）
+   ⚠️ 走 logcat 要求链上 **`-llog`**（`__android_log_print` 是 weak 未定义 →
+   解析不到就静默跳过那一路）。消费方 `lib-ndk.sh` 有 `LOCAL_LDLIBS := -llog`；
+   用 `nox protect` 自建时要自己 `--link '-llog'`，否则 logcat 那路没有。
+
 报告内容（v3）：
 
 ```
