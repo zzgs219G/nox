@@ -1025,6 +1025,13 @@ static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
      * 但 /proc/self/maps 的路径列由内核填，用户在 Android 上无法伪造
      * 成相对路径。所以这条放行不构成实际绕过面。 */
     uint32_t bad = 0u;
+    /* ⚠️ 2026-12-16 补（CNB issue #1 第 7 条）：先算长度，别读到 '\0' 之后。
+     *    原实现 `apk_path[k]` 直接读 —— 规则最长 16 字节，而 apk_path 短于它
+     *    时会读进 `'\0'` 后面的未初始化栈字节（逻辑结论不受影响，因为
+     *    全等匹配要求整串一致；但 MSAN 会红，且"读越界"本身不该留）。
+     *    ⚠️ 仍然【不早退】：长度比较也做成"不相等计数"，保持恒定时间。 */
+    size_t path_len = 0;
+    while (apk_path[path_len] != '\0') path_len++;
 
     /* 逐条比对，命中即把正负标志累加。
      * ⚠️ 不早退：早退会让攻击者按耗时推断命中了哪条，
@@ -1034,8 +1041,11 @@ static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
          * ⚠️ 必须用计数而不是布尔：布尔会被编译器折成早退分支，
          *    留下一条可 patch 的条件跳转（本轮首版就是这么错的）。 */
         uint32_t diff = 0;
+        /* 长度不等 → 直接记 diff 非零（不读越界字节） */
+        diff |= (uint32_t)((path_len != (size_t)kRules[i].len) ? 1u : 0u);
         for (int k = 0; k < kRules[i].len; k++) {
-            uint8_t c = (uint8_t)apk_path[k];
+            /* k < len ≤ path_len 时才读；否则用 0 占位（diff 已非零） */
+            uint8_t c = (k < (int)path_len) ? (uint8_t)apk_path[k] : (uint8_t)0;
             uint8_t e = (uint8_t)(kEnc[kRules[i].off + k] ^ 0x5A);
             diff |= (uint32_t)(c ^ e);
         }
@@ -2474,7 +2484,12 @@ void ncg_probe_instances_fwd(const void *self_base) {
      *    （rp_trace_by_id → rp_trace_line → 里面就有 logcat 分支）。 */
     {
         char pb[96];
-        snprintf(pb, sizeof(pb), "lines=%d inodes=%d self=%08lx",
+        char fmt[64];
+        /* ⚠️ 2026-12-16：格式串也走密文表（原来 "lines=%d ..." 是明文 ——
+         *    CNB issue 复核 #2：字段名 lines/inodes/self 已经把「在数映射
+         *    行数和 inode」说清了，泄露量不比 PROBE 前缀少）。 */
+        ncg_trace_text(NCG_TR_PROBE_SUM_FMT, fmt, sizeof(fmt));
+        snprintf(pb, sizeof(pb), fmt,
                  lines, nino,
                  (unsigned long)(((uintptr_t)self_base) & 0xFFFFFFFFUL));
         ncg_trace_s(NCG_TR_PROBE_SUM, pb);
@@ -2485,8 +2500,9 @@ void ncg_probe_instances_fwd(const void *self_base) {
          * 说明不止 1 份额外实例。必须打印地址才能数清。 */
         for (int k = 0; k < nrange && k < 32; k++) {
             char rb[64];
-            snprintf(rb, sizeof(rb), "k=%d %08lx-%08lx",
-                     k, rstart[k], rend[k]);
+            char rfmt[64];
+            ncg_trace_text(NCG_TR_PROBE_RANGE_FMT, rfmt, sizeof(rfmt));
+            snprintf(rb, sizeof(rb), rfmt, k, rstart[k], rend[k]);
             ncg_trace_s(NCG_TR_PROBE_RANGE, rb);
         }
     }

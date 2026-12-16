@@ -138,6 +138,15 @@ STAGES = [
     #    改走密文表（与 U1~U20 同一机制）。
     ("PROBE_SUM", "P 进程映射探测（lines/inodes/self）"),
     ("PROBE_RANGE", "P 映射区间（起-止，按起始地址成组数实例）"),
+    # ⚠️ 2026-12-16 补（CNB issue 复核 #2）：上两条只搬了「阶段文案」，
+    #    **payload 的格式串还是明文** ——
+    #        "lines=%d inodes=%d self=%08lx"
+    #        "k=%d %08lx-%08lx"
+    #    字段名 lines/inodes/self 已经把「在数映射行数和 inode」说清了，
+    #    泄露量不比 PROBE 前缀少。→ 格式串也进密文表。
+    #    ⚠️ 这两条只给 ncg_trace_text() 取（不进日志），别当阶段文案用。
+    ("PROBE_SUM_FMT", "lines=%d inodes=%d self=%08lx"),
+    ("PROBE_RANGE_FMT", "k=%d %08lx-%08lx"),
     # 「needed/direct/unknown」也是明文 —— 同上，改走密文表。
     ("LOAD_ORIGIN_NEEDED", "加载来源: so 依赖带起(needed)"),
     ("LOAD_ORIGIN_DIRECT", "加载来源: Java 主动加载(direct)"),

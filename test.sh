@@ -1934,5 +1934,48 @@ else
     echo "     → 修：nox 的 CFLAGS_BASE + make-zip-lib.sh 的 CFLAGS 都加 -DNCG_PATH_STRICT" >&2
 fi
 
+# ── V22b 产物侧断言：宏真的生效（不能只 grep 脚本文本）─────────────────
+#
+# ⚠️ 2026-12-16 补（CNB issue 复核 #3）：V22 只 grep 了**两处脚本文本**
+#    —— 那是代理指标。如果「脚本里写了但没传进编译器」（比如被后面的
+#    变量覆盖、或被条件分支跳过），V22 照样绿。
+#
+# 产物侧判据（issue 实测过，本脚本复现）：
+#     有宏 → ncg_apk_path_fault ≈ 0xa4 字节，且两个 .rodata 符号
+#            ncg_apk_path_fault.kEnc / .kRules 存在
+#     无宏 → ncg_apk_path_fault ≈ 0x12 字节，kEnc/kRules 彻底消失
+# 所以「编译时带上 -DNCG_PATH_STRICT 后，那两个符号还在」= 宏真的生效。
+echo "── V22b 产物侧：带 -DNCG_PATH_STRICT 编出来，规则表还在吗 ──"
+if [ "$HAS_SRC" != "1" ]; then
+    skip "V22b 静态库形态（.a 已编译，无从重编）—— 判据在 V22"
+else
+    _V22B=$(mktemp -d)
+    cp "$GUARD_DIR"/*.h "$_V22B"/ 2>/dev/null
+    _v22b_srcs=$(ls "$GUARD_DIR"/*.c | grep -v '/nc_guard_jni\.c$' | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    _V22B_NM=$(command -v llvm-nm || command -v nm || true)
+    if [ -z "$_V22B_NM" ]; then
+        skip "V22b 缺 llvm-nm/nm（装 binutils/clang 后可查）"
+    elif ( cd "$_V22B" && clang -fPIC -shared -Oz -DNC_GUARD_SECTIONED \
+            -DNCG_PATH_STRICT -I"$_V22B" $_v22b_srcs -o v22b.so ) 2>"$_V22B/cc.log"; then
+        _sym=$("$_V22B_NM" -S --defined-only "$_V22B/v22b.so" 2>/dev/null \
+               | awk '/ncg_apk_path_fault$/{print $2}')
+        _hasenc=$("$_V22B_NM" --defined-only "$_V22B/v22b.so" 2>/dev/null \
+               | grep -c 'ncg_apk_path_fault\.kEnc')
+        _hasrules=$("$_V22B_NM" --defined-only "$_V22B/v22b.so" 2>/dev/null \
+               | grep -c 'ncg_apk_path_fault\.kRules')
+        _sz=$(( 16#${_sym:-0} ))
+        if [ "$_hasenc" -ge 1 ] && [ "$_hasrules" -ge 1 ] && [ "$_sz" -gt 64 ]; then
+            ok "V22b 宏真的生效（ncg_apk_path_fault=$_sz B + kEnc/kRules 在位）"
+        else
+            bad "V22b 带宏编出来规则表却没了（size=$_sz kEnc=$_hasenc kRules=$_hasrules）"
+            echo "     → -DNCG_PATH_STRICT 没传进编译器（脚本里写了但被覆盖/跳过了？）" >&2
+        fi
+    else
+        bad "V22b 编译失败（带 -DNCG_PATH_STRICT）"; head -5 "$_V22B/cc.log" >&2
+    fi
+    rm -rf "$_V22B"
+fi
+
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="

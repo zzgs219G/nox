@@ -284,6 +284,10 @@ typedef enum {
      * 改用密文表（enums 与 ncg_trace_tab 同一列表生成）。 */
     NCG_TR_PROBE_SUM,
     NCG_TR_PROBE_RANGE,
+    /* payload 的**格式串**（2026-12-16 补）：只给 ncg_trace_text() 取用，
+     * 不当阶段文案写日志。 */
+    NCG_TR_PROBE_SUM_FMT,
+    NCG_TR_PROBE_RANGE_FMT,
     /* 「needed/direct/unknown」同理（原来 ncg_load_origin 返回字面量）。 */
     NCG_TR_LOAD_ORIGIN_NEEDED,
     NCG_TR_LOAD_ORIGIN_DIRECT,
@@ -364,6 +368,10 @@ void ncg_trace_i(int id, long long v);
 
 /* 带字符串的阶段（记录路径、段名、错误描述） */
 void ncg_trace_s(int id, const char *s);
+
+/* 取一条密文文案（不写日志）—— 给「payload 的格式串」用。
+ * 2026-12-16 加：PROBE 的格式串原来还是明文。返回 out（失败返回空串）。 */
+const char *ncg_trace_text(int id, char *out, size_t cap);
 
 /* 计算日志文件路径（哨兵 /storage/emulated/0/xixin_debug 存在才算开）。 */
 int ncg_debug_log_path(char *out, size_t cap);
