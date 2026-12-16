@@ -431,7 +431,10 @@ python3 so-section-lock.py out.so out.so --strip-meta      # ← 新增
 写进了 `.nck`/`.ncks` 槽，任何挪动都会让运行期基址计算全错，
 且崩溃点是 `.xv3n` 里的 SIGILL —— 症状完全不指向 objcopy。
 
-实测 `--remove-section` 对本产物不改任何 `sh_addr`/`sh_offset`，
+实测 `--remove-section` 对本产物**不改任何 `sh_addr`**（锁箱契约就是它）。
+⚠️ 2026-12-17 更正：`sh_offset` **会被 GNU objcopy 2.40 挪**（`.ncxhr` 实测
+off 0x483e0→0x463e0，addr 一字未动）—— 所以 `strip_meta` 的校验只比
+**sh_addr**，不比自己会变的 sh_offset（比了就是「清理永远失败」）。
 **但不要把顺序建立在这个实测结论上**，把顺序本身做对。
 
 ### 删什么 / 为什么
