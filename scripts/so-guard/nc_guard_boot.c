@@ -35,6 +35,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>   /* snprintf（PROBE 的 payload 组装，2026-12-16）*/
 #include <stdlib.h>
 /* 自检报告开关（2026-11-13）。
  * 默认 1（生产开着 —— 排障价值远大于 1KB 体积）。
