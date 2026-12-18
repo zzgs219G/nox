@@ -66,6 +66,39 @@ import struct
 import sys
 import zlib
 
+# ── Rust 核心（noxlock）─────────────────────────────────────────────
+#
+# 2026-12-19：加密原语 + ELF 段表解析优先走 Rust（`noxlock/`，ctypes 调 C ABI）。
+#   · rc4 / hmac_sha256 / hkdf_sha256 / ctr_xor / ctr_xor_off /
+#     derive_app_keys / derive_boot_key —— 与 Python 实现**逐字节一致**
+#     （test.sh V23 双向对拍）。
+#   · ELF 段表：越界是 Rust 侧 Err（Python 切片越界是**静默短读**，
+#     会把垃圾算进密文 → 真机 SIGILL）。
+#
+# ⚠️ 没有编译好的 noxlock.so → 回落纯 Python（noxlock.py 会打 ⚠️ 到 stderr，
+#    不静默）。两边结果相同，差别只是「有没有 Rust 的类型保护」。
+# ⚠️ 用 importlib 从同目录加载，不依赖 sys.path（本脚本会被 importlib 以
+#    文件路径直接 exec，那时同目录未必在 sys.path 里）。
+_NL = None
+try:
+    if __name__ == '__main__':
+        _nl_dir = os.path.dirname(os.path.abspath(__file__))
+        if _nl_dir not in sys.path:
+            sys.path.insert(0, _nl_dir)
+        import noxlock as _NL  # noqa: E402
+    else:
+        # 被 importlib 当模块 exec：按文件路径找同目录的 noxlock.py
+        import importlib.util as _ilu
+        _nl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                'noxlock.py')
+        if os.path.isfile(_nl_path):
+            _sp = _ilu.spec_from_file_location('_noxlock', _nl_path)
+            _m = _ilu.module_from_spec(_sp)
+            _sp.loader.exec_module(_m)
+            _NL = _m
+except Exception:  # 没有 .so / 没 noxlock.py → 走纯 Python
+    _NL = None
+
 
 # ── 从 nc_guard_layout.h 抽取契约常量（2026-10-20）──────────────────
 # 为什么让 Python 从 C 头文件抽，而不是反过来（C 从 Python 抽）：
@@ -231,6 +264,25 @@ class ElfError(Exception):
 # 32 位布局差异：e_shoff 在 0x20、 Elf_Shdr 字段宽度从 8→4 字节
 class Elf:
     def __init__(self, data: bytes):
+        # 2026-12-19：有 Rust 就走了 Rust 的**有界**解析。
+        #   Python 版在 struct.unpack_from 越界时抛 struct.error（未捕获），
+        #   而切片 elf.data[a:b] 越界是**静默短读** —— 后者会把垃圾算进密文。
+        #   Rust 侧每个越界都是 Err（见 noxlock/src/lib.rs 的 Elf::parse）。
+        if _NL is not None and _NL.ENABLED:
+            try:
+                hdr, secs = _NL.elf_parse(data)
+            except _NL.ElfErr as e:
+                raise ElfError(str(e))
+            self.is64 = (data[4] == 2)
+            self.data = bytearray(data)
+            self.e_shoff = hdr['e_shoff']
+            self.e_shentsize = hdr['e_shentsize']
+            self.e_shnum = hdr['e_shnum']
+            self.e_shstrndx = hdr['e_shstrndx']
+            self.sections = secs
+            stroff = self.sections[self.e_shstrndx]['offset']
+            self._strtab = bytes(self.data[stroff:])
+            return
         if data[:4] != b'\x7fELF':
             raise ElfError('not an ELF file')
         if data[5] != 1:
@@ -269,7 +321,8 @@ class Elf:
             else:
                 sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = f[:6]
             self.sections.append(dict(name_off=sh_name, type=sh_type, flags=sh_flags,
-                                      addr=sh_addr, offset=sh_offset, size=sh_size))
+                                      addr=sh_addr, offset=sh_offset, size=sh_size,
+                                      index=i))   # 2026-12-19：Rust 侧也带 index，两边同形
         stroff = self.sections[self.e_shstrndx]['offset']
         self._strtab = bytes(self.data[stroff:])
         for s in self.sections:
@@ -290,6 +343,9 @@ class Elf:
 
 # ── RC4（与 Xop crypto/rc4.c 同算法；size-preserving 流密码）────────
 def rc4(key: bytes, data: bytes) -> bytes:
+    # Rust 优先（逐字节同结果；gen-trace 的 V23 双向对拍钉住）
+    if _NL is not None and _NL.ENABLED:
+        return _NL.rc4(key, data)
     S = list(range(256))
     j = 0
     for i in range(256):
@@ -307,6 +363,8 @@ def rc4(key: bytes, data: bytes) -> bytes:
 
 # ── HKDF-SHA256（与 Xop crypto/key_ladder.cpp 同 label 规则）───────
 def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
+    if _NL is not None and _NL.ENABLED:
+        return _NL.hkdf_sha256(ikm, salt, info, length)
     prk = hmac_sha256(salt, ikm)
     okm = b''
     t = b''
@@ -319,6 +377,8 @@ def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
 
 
 def hmac_sha256(key: bytes, msg: bytes) -> bytes:
+    if _NL is not None and _NL.ENABLED:
+        return _NL.hmac_sha256(key, msg)
     block = 64
     if len(key) > block:
         key = hashlib.sha256(key).digest()
@@ -372,6 +432,8 @@ def ctr_keystream(key: bytes, dom: int, n: int) -> bytes:
 
 def ctr_xor(key: bytes, dom: int, data: bytes) -> bytes:
     """SHA-256-CTR 加解密（对称：同一函数既加密也解密）。"""
+    if _NL is not None and _NL.ENABLED:
+        return _NL.ctr_xor(key, dom, data)
     ks = ctr_keystream(key, dom, len(data))
     return bytes(b ^ k for b, k in zip(data, ks))
 
@@ -389,6 +451,8 @@ def derive_app_keys(master: bytes, cert_sha256: bytes, package: str) -> dict:
     （96 字节签名表，结构高度可猜）就能反推 .ncx 前 96 字节明文。
     现在 .ncxr 用独立的 so_r 域，两段的 keystream 互相不可推导。
     """
+    if _NL is not None and _NL.ENABLED:
+        return _NL.derive_app_keys(master, cert_sha256, package)
     out = {}
     for label, dom in (('nc-dex-v1', 'dex'), ('nc-insn-v1', 'insn'),
                        ('nc-so-v1', 'so'), ('nc-warm-v1', 'warm'),
@@ -450,6 +514,12 @@ def _derive_boot_key(elf: 'Elf') -> bytes:
             'boot_key 强度不足' % (span, span_min))
 
     region = bytes(elf.data[text['offset']: text['offset'] + span])
+    if _NL is not None and _NL.ENABLED:
+        # Rust 侧同规则（ikm = CRC32(region) BE || region[:16] || region[-16:]；
+        # salt/info 来自 layout.h）。上面两条 Python 检查先做，失败文案不变。
+        return _NL.derive_boot_key(region, span_max, span_min,
+                                   _LAYOUT['NC_BOOT_SALT_INIT'],
+                                   _LAYOUT['NC_BOOT_INFO'])
     crc = _boot_crc32(region)
     ikm = struct.pack('>I', crc) + region[:16] + region[-16:]
     salt = _LAYOUT['NC_BOOT_SALT_INIT']
@@ -767,6 +837,8 @@ def ctr_xor_off(key: bytes, dom: int, seg_off: int, data: bytes) -> bytes:
     与 ctr_xor() 的差别：那个是"从 0 起、整段原地"，这个是"可任意起点"。
     ctr_xor_off(key, dom, 0, data) 与 ctr_xor(key, dom, data) 结果相同。
     """
+    if _NL is not None and _NL.ENABLED:
+        return _NL.ctr_xor_off(key, dom, seg_off, data)
     out = bytearray()
     ctr = seg_off // 32
     skip = seg_off % 32
@@ -1536,9 +1608,20 @@ def _rename_section_inplace(elf: 'Elf', sec, new_name: str) -> bool:
     ⚠️ 新名长度必须 <= 原名长度（段名在 shstrtab 里是紧凑 NUL 结尾字符串，
        写超长会覆盖下一个段名）。
     """
-    raw = new_name.encode('ascii')
-    if len(raw) > len(sec['name']):
+    if len(new_name) > len(sec['name']):
         return False                      # 超长会覆盖相邻字符串
+    if _NL is not None and _NL.ENABLED and sum(
+            1 for x in elf.sections if x['name'] == sec['name']) == 1:
+        # Rust 有界写（越界 = Err 而非静默短读）。
+        try:
+            ok = _NL.elf_rename_inplace(elf.data, sec['name'], new_name)
+        except _NL.ElfErr:
+            ok = False
+        if not ok:
+            return False
+        sec['name'] = new_name
+        return True
+    raw = new_name.encode('ascii')
     strh = elf.sections[elf.e_shstrndx]
     base = strh['offset'] + sec['name_off']
     # 原位置总占用 = 名字长度 + 1（NUL 终止符）
@@ -1591,6 +1674,16 @@ def _resize_section(elf: 'Elf', sec, new_size: int) -> bool:
     """
     if new_size > sec['size']:
         return False
+    if _NL is not None and _NL.ENABLED and sum(
+            1 for x in elf.sections if x['name'] == sec['name']) == 1:
+        try:
+            ok = _NL.elf_resize(elf.data, sec['name'], new_size)
+        except _NL.ElfErr:
+            ok = False
+        if not ok:
+            return False
+        sec['size'] = new_size
+        return True
     off = elf.e_shoff + (sec['index'] if 'index' in sec else 0) * elf.e_shentsize
     # 用段在 sections 列表中的位置定位（Elf 解析时未存 index，这里回溯）
     idx = None

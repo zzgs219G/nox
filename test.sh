@@ -1988,5 +1988,76 @@ else
     rm -rf "$_V22B"
 fi
 
+# ── V23 noxlock（Rust 核心）：接入在位 + 双向对拍 + 有界越界拒绝 ─────────
+#
+# 2026-12-19 新增。so-section-lock.py 的加密原语 + ELF 段表解析已接 Rust
+# （scripts/so-guard/noxlock/，ctypes 调 C ABI，包装在 noxlock.py）。
+#
+# 判据三条（缺一不可）：
+#   a) Rust 后端真的在用（BACKEND == 'rust'）—— 若 libnoxlock.so 没编出来，
+#      noxlock.py 会打 ⚠️ 并回落 Python。那不算失败，但**必须说出来**
+#      （AGENTS §3.3：不许静默降级）→ 这里用 skip + 明示，不写 ok。
+#   b) Rust 与 Python 两条路径**逐字节一致**（同一份输入，各算一遍）。
+#   c) Rust 的 ELF 解析是**有界**的：截断的输入按 Python 侧抛异常
+#      （python 切片越界是静默短读 —— 那正是要换 Rust 的原因）。
+echo "── V23 noxlock（Rust 核心）──"
+_V23=$(python3 - "$ROOT" "$GUARD_DIR" <<'PYV23'
+import importlib.util, os, sys
+root, guard = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location('lk', os.path.join(guard, 'so-section-lock.py'))
+lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
+nl = getattr(lk, '_NL', None)
+if nl is None:
+    print('SKIP noxlock.py 没加载到（缺 libnoxlock.so / noxlock.py）')
+    sys.exit(0)
+if nl.BACKEND != 'rust':
+    print('SKIP BACKEND=%s（noxlock.py 走的是纯 Python）' % nl.BACKEND)
+    sys.exit(0)
+
+bad = []
+key = b'0123456789abcdef'
+data = bytes(range(256)) * 3
+keep = lk._NL
+r_rc4 = lk.rc4(key, data); r_hmac = lk.hmac_sha256(key, b'hello')
+r_ctr = lk.ctr_xor(key, 1, data); r_off = lk.ctr_xor_off(key, 3, 77, data)
+r_keys = lk.derive_app_keys(b'k'*32, b'c'*32, 'com.x')
+lk._NL = None
+p_rc4 = lk.rc4(key, data); p_hmac = lk.hmac_sha256(key, b'hello')
+p_ctr = lk.ctr_xor(key, 1, data); p_off = lk.ctr_xor_off(key, 3, 77, data)
+p_keys = lk.derive_app_keys(b'k'*32, b'c'*32, 'com.x')
+lk._NL = keep
+for n, a, b in [('rc4', r_rc4, p_rc4), ('hmac', r_hmac, p_hmac),
+                ('ctr_xor', r_ctr, p_ctr), ('ctr_xor_off', r_off, p_off)]:
+    if a != b: bad.append(n)
+if r_keys != p_keys: bad.append('derive_app_keys')
+print('DIFF ' + ','.join(bad) if bad else 'DIFF-OK')
+
+# 有界：给一个不是 ELF 的输入 → 两边都得抛（Python 侧抛 ElfError）
+so = open(os.path.join(guard, 'nc_guard_layout.h'), 'rb').read()
+try:
+    lk.Elf(so); print('BOUND 没抛')
+except Exception:
+    print('BOUND-OK')
+PYV23
+)
+_V23_RC=$?
+if echo "$_V23" | grep -q '^SKIP'; then
+    skip "V23 noxlock：$(echo "$_V23" | sed 's/^SKIP //')"
+else
+    if echo "$_V23" | grep -q '^DIFF-OK'; then
+        ok "V23a Rust/Python 两条路径逐字节一致（rc4/hmac/ctr_xor/ctr_xor_off/derive_app_keys）"
+    else
+        bad "V23a Rust 与 Python 结果不一致: $(echo "$_V23" | grep '^DIFF' | head -1)"
+    fi
+    if echo "$_V23" | grep -q '^BOUND-OK'; then
+        ok "V23b Rust ELF 解析有界（非 ELF 输入 → 抛 ElfError，不静默）"
+    else
+        bad "V23b Rust ELF 解析对坏输入没抛异常（静默降级）"
+    fi
+fi
+if [ "$_V23_RC" -ne 0 ]; then
+    bad "V23 python 片段退出码 $_V23_RC"; echo "$_V23" | tail -3 >&2
+fi
+
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="

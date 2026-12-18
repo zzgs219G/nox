@@ -1,0 +1,23 @@
+[package]
+name = "noxlock"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "nox 锁箱器（so-section-lock.py）的 Rust 核心：加密原语 + ELF 段表读写"
+
+[lib]
+name = "noxlock"
+crate-type = ["cdylib", "rlib"]
+
+
+[dependencies]
+sha2 = "0.10.9"
+hmac = "0.12.1"
+crc32fast = "1.5.2"
+
+[profile.release]
+opt-level = "z"
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"

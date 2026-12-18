@@ -46,6 +46,16 @@ chmod +x "$STAGE/nox"
 # ── 设施源码 ──
 mkdir -p "$STAGE/so-guard"
 cp scripts/so-guard/*.c scripts/so-guard/*.h scripts/so-guard/*.py "$STAGE/so-guard/"
+# noxlock（Rust 核心，2026-12-19）：源码形态同时发 Rust crate 源码 + 已编好的
+# .so（有的话）。⚠️ 不带 target/（198MB）—— 源码里给 Cargo.toml/Cargo.lock/src。
+if [ -d scripts/so-guard/noxlock ]; then
+    mkdir -p "$STAGE/so-guard/noxlock"
+    cp scripts/so-guard/noxlock/Cargo.toml scripts/so-guard/noxlock/Cargo.lock "$STAGE/so-guard/noxlock/"
+    cp -R scripts/so-guard/noxlock/src "$STAGE/so-guard/noxlock/"
+fi
+if [ -f scripts/so-guard/libnoxlock.so ]; then
+    cp scripts/so-guard/libnoxlock.so "$STAGE/so-guard/"
+fi
 rm -rf "$STAGE/so-guard/__pycache__"
 
 # ── 样本与示例 ──

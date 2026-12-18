@@ -65,7 +65,22 @@ jobs:
           fi
           ls -la fixtures/sample.apk
 
-      - name: 自测（V1–V9，判据 0 失败）
+      # 2026-12-19：编译 noxlock（锁箱器的 Rust 核心）。
+      # 为什么要做：so-section-lock.py 的加密原语 + ELF 解析已接 Rust
+      # （test.sh 的 V23 钉住「两边逐字节一致」+「ELF 解析有界」）。
+      # 不编也不会红 —— V23 会 skip 并明示「走的是纯 Python」，但那等于
+      # CI 上从没验过 Rust 那份实现，所以这里主动编出来。
+      # ⚠️ ubuntu-latest 自带 Rust（1.100.x）；没装 rust 会失败 → 说明 runner
+      #    镜像变了，需要显式加 rustup（当前不需要）。
+      - name: 编译 noxlock（Rust 核心）
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/build-noxlock.sh
+          else
+            echo "⚠️ 没有 cargo → 跳过（V23 会 skip 并明示走纯 Python）"
+          fi
+
+      - name: 自测（V1–V23，判据 0 失败）
         run: |
           chmod +x test.sh
           ./test.sh
@@ -215,6 +230,18 @@ jobs:
           SRC=$(find . -maxdepth 1 -type d -name 'amice-android-ndk-*' | head -1)
           mv "$SRC"/* . && rmdir "$SRC"
           echo "OK: 解压完成"
+
+      # 2026-12-19：编 noxlock 并随包发（只在 CI 的 x86_64-linux 上编）。
+      # 包里带 .so → 消费方（ubuntu-24.04）解压后 so-section-lock.py 直接走
+      # Rust 路径。平台不匹配时 ctypes.CDLL 抛 OSError → noxlock.py 自动
+      # 回落纯 Python（结果一致，只少了 Rust 的类型保护），不静默。
+      - name: 编译 noxlock（Rust 核心，随包分发）
+        run: |
+          if command -v cargo >/dev/null 2>&1; then
+            bash scripts/build-noxlock.sh
+          else
+            echo "⚠️ 没有 cargo → 不编 Rust 核心（包里走纯 Python）"
+          fi
 
       - name: 打包（静态库形态）
         env:

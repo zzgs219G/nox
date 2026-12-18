@@ -20,3 +20,9 @@ example/build/
 
 # 旧静态库方案的产物目录（已废弃，保留忽略以免历史残留进库）
 lib/
+
+# Rust 构建产物（noxlock：锁箱器的 Rust 核心）
+scripts/so-guard/noxlock/target/
+# noxlock 编译产物 .so（由 scripts/build-noxlock.sh 生成，可再生产）
+scripts/so-guard/libnoxlock.so
+scripts/so-guard/noxlock/target/

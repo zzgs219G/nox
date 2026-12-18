@@ -287,6 +287,16 @@ chmod +x "$STAGE/nox"
 #    放错层级 = 链接期找不到 = 空壳 so。
 mkdir -p "$STAGE/so-guard/lib"
 cp scripts/so-guard/*.h scripts/so-guard/*.py "$STAGE/so-guard/"
+# noxlock（Rust 核心，2026-12-19）：只有「本机编出来的 libnoxlock.so」才随包。
+# 它是**构建期**工具（Linux x86_64 上跑的），不是 Android 库 —— 不进 lib/<abi>/。
+# ⚠️ 没有就不放（noxlock.py 会自动回落纯 Python，结果一致，打一行 ⚠️）。
+# ⚠️ 名字必须 libnoxlock.so：noxlock.so 与 noxlock.py 同名，import 会先中 .so。
+if [ -f "$ROOT/scripts/so-guard/libnoxlock.so" ]; then
+    cp "$ROOT/scripts/so-guard/libnoxlock.so" "$STAGE/so-guard/"
+    echo "   noxlock: 已带上 libnoxlock.so ($(stat -c%s "$ROOT/scripts/so-guard/libnoxlock.so") B)"
+else
+    echo "   noxlock: 本机没编（无 libnoxlock.so）→ 包里走纯 Python"
+fi
 # VMP profile（2026-11-06）：函数级隔离的配置源。
 # ⚠️ 必须随包发：消费方的源码形态若自己开混淆（protect.sh 的 AMICE_BUNDLE
 #    分支）需要它；且 amice bundle 里【不含】profile 源码（profile 是编进

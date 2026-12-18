@@ -188,6 +188,39 @@ k_mac   = HKDF(master, SHA256(certDER), "nc-so-mac-v1"+pkg, 16)
 完整性校验形同虚设。改 label 必须同步 `nc_guard_key.c` 的
 `ncg_derive_k_so/k_mac/k_so_r`。
 
+### 1.4 `so-guard/noxlock/` — 锁箱器的 Rust 核心（2026-12-19）
+
+`so-section-lock.py` 里「按字节解析 ELF 段表」+「加密原语」现在有 Rust 版
+（`noxlock/`，ctypes 调 C ABI，包装在 `noxlock.py`）。
+
+**为什么**：Python 的切片越界是**静默短读**（`struct.unpack_from` 抛
+`struct.error`，但 `elf.data[a:b]` 只是变短）→ 偏移错一格就把垃圾算进密文
+→ 真机 SIGILL。Rust 侧：
+
+- 越界是 `Option`/`Result`，**编译期必须处理**（`Elf::read` / `Elf::write`）
+- `FileOff` / `VirtAddr` / `ByteLen` 是三个互不可赋的 newtype
+  （2026-12-16 踩过「`$4` 是 Off 却叫它 addr」）
+- 每个函数与 Python 版**逐字节一致**（`test.sh` 的 V23a 双向对拍）
+
+| 什么 | 在哪 |
+|---|---|
+| Rust 实现 | `scripts/so-guard/noxlock/src/lib.rs` |
+| ctypes 包装 | `scripts/so-guard/noxlock.py`（`BACKEND` = `rust`/`python`，`ENABLED`） |
+| 编译 | `bash scripts/build-noxlock.sh` → `scripts/so-guard/libnoxlock.so` |
+| 单测 | `cd scripts/so-guard/noxlock && cargo test`（6 个：RFC 向量 + 偏移一致性） |
+| 断言 | `test.sh` V23a（逐字节一致）+ V23b（ELF 解析有界） |
+
+⚠️ **没有 `libnoxlock.so` ≠ 失败**：`noxlock.py` 会打一行 ⚠️ 并回落纯 Python
+（两边同结果，只少了 Rust 的类型保护），V23 走 `skip` 并**明示原因** ——
+这是 AGENTS §3.3「不许静默降级」的反向用法：**降级允许，但必须说出来**。
+
+⚠️ 产物名必须是 `libnoxlock.so`：`noxlock.so` 与 `noxlock.py` 同名，Python
+的 import 解析会把 `.so` 排在 `.py` 前面 → `import noxlock` 报
+「不是 Python 扩展模块」。
+
+⚠️ 这是**构建期**工具库，不进 so 产物 —— 与运行期约束（段布局 / 零重定位 /
+内联 svc）无关，改它不影响 `nc_guard_*.c` 的任何契约。
+
 ---
 
 ## 2. 三条不能违反的加密纪律
@@ -344,6 +377,7 @@ Python，所以**锁箱格式始终公开** —— `.a` 藏的是 C 实现，不
 | `test.sh` 断言 | 反向验证：故意改坏 → 确认转红 → 恢复 |
 | `scripts/make-zip-*.sh` / `nox` | 打 zip → **解压到干净目录** → 跑 `./test.sh` |
 | `so-section-lock.py` | 用**真机产物**跑一遍 `--strip-meta`，确认 `.eh_frame`/`.comment` 归零且段地址未变 |
+| `noxlock/`（Rust 核心） | `cargo test` 6/6 + `bash scripts/build-noxlock.sh` + `./test.sh` 的 V23 必须绿 |
 | CI workflow | 本地 `python3 -c "import yaml;yaml.safe_load(...)"` + 手动触发一次 |
 | `#ifdef` 包起来的代码 | **两种形态都要编译**：定义宏 + 不定义宏，各编一遍（`clang -c -O2` 就够）。只测一种等于没测 |
 | 新增 `#ifdef` 分支 | 跑 `test.sh` —— 有些断言依赖被关掉的功能（如 V12 靠 `NCG_REPORT_PATH` 触发报告），关掉后 V12a 会红，需在测试里同步加宏 |
