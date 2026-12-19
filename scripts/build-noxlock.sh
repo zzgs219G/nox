@@ -25,7 +25,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 NOXROOT=$(pwd)
-CRATE="$NOXROOT/scripts/so-guard/noxlock"
+CRATE="$NOXROOT/scripts/so-guard/nox-lock"
 OUT="$NOXROOT/scripts/so-guard/libnoxlock.so"
 
 if ! command -v cargo >/dev/null 2>&1; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""noxlock.py — Rust 核心（noxlock/）的 ctypes 包装。
+"""noxlock.py — Rust 核心（nox-lock/）的 ctypes 包装。
 
 为什么有这个文件
 ================
@@ -8,7 +8,7 @@
   · 算 RC4 / HKDF / SHA-256-CTR / boot_key
 这两块的 bug 都是「偏移错一格 → 静默算错 → 真机 SIGILL」，Python 不报错。
 Rust 侧把「越界 = 编译期必须处理的 Option」+「FileOff / VirtAddr 两个 newtype」
-写死（`noxlock/src/lib.rs`），腾出来的正是这个安全边际。
+写死（`nox-lock/src/lib.rs`），腾出来的正是这个安全边际。
 
 本文件只做一件事：把 Rust 的 C ABI 包成 Python 函数，**签名与
 so-section-lock.py 里的同名函数完全一致**（drop-in）。
@@ -22,7 +22,7 @@ so-section-lock.py 里的同名函数完全一致**（drop-in）。
 少了 Rust 的类型保护」，不是结果变了。
 
 编译：`bash scripts/build-noxlock.sh`（需要 cargo；`cargo build --release`
-在 noxlock/ 下产 `target/release/libnoxlock.so`，脚本会拷成本文件的同目录）。
+在 nox-lock/ 下产 `target/release/libnoxlock.so`，脚本会拷成本文件的同目录）。
 """
 import ctypes
 import os
@@ -36,23 +36,34 @@ _CANDS = [
     #    Python 的 import 解析会把 .so（extension suffix）排在 .py 前面，
     #    `import noxlock` 就变成「不是 Python 扩展模块」的报错。
     os.path.join(_HERE, 'libnoxlock.so'),
-    os.path.join(_HERE, 'noxlock', 'target', 'release', 'libnoxlock.so'),
+    # ⚠️ 目录名是 nox-lock（带连字符）。不是 noxlock —— 2026-12-19 改名时
+    #    这里漏改过，症状是"明明编出来了却走纯 Python"。
+    os.path.join(_HERE, 'nox-lock', 'target', 'release', 'libnoxlock.so'),
 ]
 
 _LIB = None
+_LIB_ERR = None   # 找不到 vs 加载失败（架构不对）是两回事，文案要分得清
 for _p in _CANDS:
     if os.path.isfile(_p):
         try:
             _LIB = ctypes.CDLL(_p)
             break
-        except OSError:
+        except OSError as _e:
             _LIB = None
+            _LIB_ERR = '%s: %s' % (_p, _e)
 
 if _LIB is None:
     # 不可静默：把「走了纯 Python」说出来（结果一致，但没有 Rust 的类型保护）
-    print('⚠️ noxlock.so 未找到 → so-section-lock.py 走纯 Python 实现'
-          '（结果逐字节一致；要 Rust 的类型保护请跑 scripts/build-noxlock.sh）',
-          file=sys.stderr)
+    if _LIB_ERR:
+        # ⚠️ 最常见原因：**架构不对** —— zip 里的那份是 CI（x86_64）编的，
+        #    在 aarch64 机器上 NDK/aarch64 那份才加载得了。说「未找到」会误导。
+        print('⚠️ noxlock.so 加载失败（%s）→ so-section-lock.py 走纯 Python 实现'
+              '（多数是本机架构与 .so 不符：跑 scripts/build-noxlock.sh 重编一份）'
+              % _LIB_ERR, file=sys.stderr)
+    else:
+        print('⚠️ noxlock.so 未找到 → so-section-lock.py 走纯 Python 实现'
+              '（结果逐字节一致；要 Rust 的类型保护请跑 scripts/build-noxlock.sh）',
+              file=sys.stderr)
 
 # `BACKEND` 供 test.sh 断言使用（'rust' | 'python'）
 BACKEND = 'rust' if _LIB is not None else 'python'

@@ -68,7 +68,7 @@ import zlib
 
 # ── Rust 核心（noxlock）─────────────────────────────────────────────
 #
-# 2026-12-19：加密原语 + ELF 段表解析优先走 Rust（`noxlock/`，ctypes 调 C ABI）。
+# 2026-12-19：加密原语 + ELF 段表解析优先走 Rust（`nox-lock/`，ctypes 调 C ABI）。
 #   · rc4 / hmac_sha256 / hkdf_sha256 / ctr_xor / ctr_xor_off /
 #     derive_app_keys / derive_boot_key —— 与 Python 实现**逐字节一致**
 #     （test.sh V23 双向对拍）。
@@ -267,7 +267,7 @@ class Elf:
         # 2026-12-19：有 Rust 就走了 Rust 的**有界**解析。
         #   Python 版在 struct.unpack_from 越界时抛 struct.error（未捕获），
         #   而切片 elf.data[a:b] 越界是**静默短读** —— 后者会把垃圾算进密文。
-        #   Rust 侧每个越界都是 Err（见 noxlock/src/lib.rs 的 Elf::parse）。
+        #   Rust 侧每个越界都是 Err（见 nox-lock/src/lib.rs 的 Elf::parse）。
         if _NL is not None and _NL.ENABLED:
             try:
                 hdr, secs = _NL.elf_parse(data)

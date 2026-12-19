@@ -188,10 +188,21 @@ k_mac   = HKDF(master, SHA256(certDER), "nc-so-mac-v1"+pkg, 16)
 完整性校验形同虚设。改 label 必须同步 `nc_guard_key.c` 的
 `ncg_derive_k_so/k_mac/k_so_r`。
 
-### 1.4 `so-guard/noxlock/` — 锁箱器的 Rust 核心（2026-12-19）
+### 1.4 `so-guard/nox-lock/` — 锁箱器的 Rust 核心（2026-12-19）
 
 `so-section-lock.py` 里「按字节解析 ELF 段表」+「加密原语」现在有 Rust 版
-（`noxlock/`，ctypes 调 C ABI，包装在 `noxlock.py`）。
+（`nox-lock/`，ctypes 调 C ABI，包装在 `noxlock.py`）。
+
+⚠️ **目录名 `nox-lock`（带连字符）vs 其余全叫 `noxlock`（不带）** ——
+刻意的不一致，不要「顺手统一」：
+
+| 名字 | 是什么 | 为什么 |
+|---|---|---|
+| `nox-lock/` | **目录** | 仓库里多词目录一律用连字符（`so-guard`/`string-enc`/`anti-diff`）；「rust-lock」被否 —— 那是实现语言不是用途 |
+| `noxlock.py` | ctypes 包装模块 | `import noxlock` 用它 |
+| `libnoxlock.so` | 编译产物 | 从 Cargo `[lib] name = "noxlock"` 来；**不能**叫 `noxlock.so`（与 `.py` 同名 → import 先中 .so → 报「不是 Python 扩展模块」） |
+| `build-noxlock.sh` | 编译脚本 | |
+| `noxlock_*` | C ABI 符号 | `noxlock.py` 逐个 `argtypes` 绑定（V23c 扫 `fn noxlock_*`） |
 
 **为什么**：Python 的切片越界是**静默短读**（`struct.unpack_from` 抛
 `struct.error`，但 `elf.data[a:b]` 只是变短）→ 偏移错一格就把垃圾算进密文
@@ -204,10 +215,10 @@ k_mac   = HKDF(master, SHA256(certDER), "nc-so-mac-v1"+pkg, 16)
 
 | 什么 | 在哪 |
 |---|---|
-| Rust 实现 | `scripts/so-guard/noxlock/src/lib.rs` |
+| Rust 实现 | `scripts/so-guard/nox-lock/src/lib.rs` |
 | ctypes 包装 | `scripts/so-guard/noxlock.py`（`BACKEND` = `rust`/`python`，`ENABLED`） |
 | 编译 | `bash scripts/build-noxlock.sh` → `scripts/so-guard/libnoxlock.so` |
-| 单测 | `cd scripts/so-guard/noxlock && cargo test`（6 个：RFC 向量 + 偏移一致性） |
+| 单测 | `cd scripts/so-guard/nox-lock && cargo test`（6 个：RFC 向量 + 偏移一致性） |
 | 断言 | `test.sh` V23a（逐字节一致）+ V23b（ELF 解析有界）+ V23c（`argtypes` 全覆盖） |
 
 ⚠️ **没有 `libnoxlock.so` ≠ 失败**：`noxlock.py` 会打一行 ⚠️ 并回落纯 Python
@@ -237,6 +248,24 @@ Python int 按 `c_int`(4B) 传；x86_64 SysV ABI 只有前 6 个参数走寄存�
 ⚠️ 产物名必须是 `libnoxlock.so`：`noxlock.so` 与 `noxlock.py` 同名，Python
 的 import 解析会把 `.so` 排在 `.py` 前面 → `import noxlock` 报
 「不是 Python 扩展模块」。
+
+⚠️ **`nox-lock/target/` 是 cargo 中间产物（220 MB），没用、可删、不进 git**
+（`.gitignore` 有 `scripts/so-guard/nox-lock/target/`；`git ls-files` 里只有
+`Cargo.toml`/`Cargo.lock`/`src/lib.rs` 三个文件）。删了不影响任何东西 ——
+下次 `build-noxlock.sh` 重编（几十秒）。
+```bash
+rm -rf scripts/so-guard/nox-lock/target/     # 或 cargo clean --manifest-path …
+```
+`libnoxlock.so` 也**不进 git**（`.gitignore` 的 `*.so`），但它是**打包产物**：
+`make-zip-lib.sh` / `make-zip-src.sh` 把它带进 `tools/nox.zip`，所以位置固定在
+`scripts/so-guard/`（不是 `target/release/`，那里随时会被清）。
+
+⚠️ **`libnoxlock.so` 是「宿主机架构」的 cdylib，不是双 ABI**（与 `libnox.a` 不同）：
+它只被**构建机上的 Python**（ctypes）加载，从不上手机、不进 APK。
+所以本机（aarch64 Termux）编出来是 `ARM aarch64`，CI（ubuntu-latest）编出来是
+`x86-64` —— 两份**不通用**，`noxlock.py` 有两条候选路径（同目录 / `target/release`），
+谁是本机架构的谁生效，架构不对时 `ctypes.CDLL` 抛 `OSError` → 回落纯 Python。
+对比：`lib/<abi>/libnox.a` 才是**双 ABI 静态库**，被 NDK 链接进 `libnc.so` → 进 APK。
 
 ⚠️ 这是**构建期**工具库，不进 so 产物 —— 与运行期约束（段布局 / 零重定位 /
 内联 svc）无关，改它不影响 `nc_guard_*.c` 的任何契约。
@@ -397,7 +426,7 @@ Python，所以**锁箱格式始终公开** —— `.a` 藏的是 C 实现，不
 | `test.sh` 断言 | 反向验证：故意改坏 → 确认转红 → 恢复 |
 | `scripts/make-zip-*.sh` / `nox` | 打 zip → **解压到干净目录** → 跑 `./test.sh` |
 | `so-section-lock.py` | 用**真机产物**跑一遍 `--strip-meta`，确认 `.eh_frame`/`.comment` 归零且段地址未变 |
-| `noxlock/`（Rust 核心） | `cargo test` 6/6 + `bash scripts/build-noxlock.sh` + `./test.sh` 的 V23 必须绿 |
+| `nox-lock/`（Rust 核心） | `cargo test` 6/6 + `bash scripts/build-noxlock.sh` + `./test.sh` 的 V23 必须绿 |
 | CI workflow | 本地 `python3 -c "import yaml;yaml.safe_load(...)"` + 手动触发一次 |
 | `#ifdef` 包起来的代码 | **两种形态都要编译**：定义宏 + 不定义宏，各编一遍（`clang -c -O2` 就够）。只测一种等于没测 |
 | 新增 `#ifdef` 分支 | 跑 `test.sh` —— 有些断言依赖被关掉的功能（如 V12 靠 `NCG_REPORT_PATH` 触发报告），关掉后 V12a 会红，需在测试里同步加宏 |

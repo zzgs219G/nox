@@ -2024,7 +2024,7 @@ fi
 # ── V23 noxlock（Rust 核心）：接入在位 + 双向对拍 + 有界越界拒绝 ─────────
 #
 # 2026-12-19 新增。so-section-lock.py 的加密原语 + ELF 段表解析已接 Rust
-# （scripts/so-guard/noxlock/，ctypes 调 C ABI，包装在 noxlock.py）。
+# （scripts/so-guard/nox-lock/，ctypes 调 C ABI，包装在 noxlock.py）。
 #
 # 判据三条（缺一不可）：
 #   a) Rust 后端真的在用（BACKEND == 'rust'）—— 若 libnoxlock.so 没编出来，
@@ -2084,7 +2084,7 @@ except Exception:
 #    （2026-12-19 实测：把那行注释掉，grep 照样匹配 → 恒绿）。
 #    源函数清单从 rust 源码取（新增导出自动纳入）。
 import re
-src = open(os.path.join(guard, 'noxlock', 'src', 'lib.rs'), encoding='utf-8').read()
+src = open(os.path.join(guard, 'nox-lock', 'src', 'lib.rs'), encoding='utf-8').read()
 rs_fns = sorted(set(re.findall(r'fn (noxlock_[a-z0-9_]+)', src)))
 miss = [n for n in rs_fns if getattr(getattr(nl._LIB, n, None), 'argtypes', None) is None]
 print('ARGTYPES-OK' if not miss else 'ARGTYPES-MISS ' + ','.join(miss))

@@ -22,7 +22,7 @@ example/build/
 lib/
 
 # Rust 构建产物（noxlock：锁箱器的 Rust 核心）
-scripts/so-guard/noxlock/target/
+scripts/so-guard/nox-lock/target/
 # noxlock 编译产物 .so（由 scripts/build-noxlock.sh 生成，可再生产）
 scripts/so-guard/libnoxlock.so
 scripts/so-guard/noxlock/target/
