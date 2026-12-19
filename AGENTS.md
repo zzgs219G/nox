@@ -208,11 +208,31 @@ k_mac   = HKDF(master, SHA256(certDER), "nc-so-mac-v1"+pkg, 16)
 | ctypes 包装 | `scripts/so-guard/noxlock.py`（`BACKEND` = `rust`/`python`，`ENABLED`） |
 | 编译 | `bash scripts/build-noxlock.sh` → `scripts/so-guard/libnoxlock.so` |
 | 单测 | `cd scripts/so-guard/noxlock && cargo test`（6 个：RFC 向量 + 偏移一致性） |
-| 断言 | `test.sh` V23a（逐字节一致）+ V23b（ELF 解析有界） |
+| 断言 | `test.sh` V23a（逐字节一致）+ V23b（ELF 解析有界）+ V23c（`argtypes` 全覆盖） |
 
 ⚠️ **没有 `libnoxlock.so` ≠ 失败**：`noxlock.py` 会打一行 ⚠️ 并回落纯 Python
 （两边同结果，只少了 Rust 的类型保护），V23 走 `skip` 并**明示原因** ——
 这是 AGENTS §3.3「不许静默降级」的反向用法：**降级允许，但必须说出来**。
+
+⚠️ **V23c 为什么存在**（2026-12-19 CI 踩过）：ctypes 不设 `argtypes` 时
+Python int 按 `c_int`(4B) 传；x86_64 SysV ABI 只有前 6 个参数走寄存器，
+第 7 个起走 8 字节栈槽 → 高的 4 字节是垃圾。`derive_boot_key` 有 9 个参数
+（`info`/`infolen`/`out` 走栈）→ `infolen` 读成巨大值 → 返回 -1。
+**aarch64（本机）前 8 个走寄存器 → 本地一路绿，只在 CI 上炸**。
+判据（V23c）是**运行时**的 `fn.argtypes is not None` —— 不能 grep 源码文本
+（第一版那样写，反向验证时发现注释掉那行它照样绿）。
+
+⚠️ **zip 体积 +203 KB、APK 不变**（2026-12-19 实测，回答「出包会不会变大」）：
+  · **APK 不变** —— APK 里链接的只有 `libnox.a`（C）；noxlock 不进 APK。
+    `protect.sh` 里 grep `noxlock` = 0 处。实测新旧包 `libnox.a` 还小了点
+    （arm64 1,499,522 → 1,497,730 B；v7a 1,760,046 → 1,744,502 B）——
+    那来自同批的 `env_probes.c` 改动。
+  · 变大的是**构建期**分发包：`nox-v0.9.97-logcat-obf.zip` 846,760 B →
+    `v0.9.98-noxlock-obf.zip` 1,050,166 B（**+203,406 B / +24%**），
+    93% 是 `libnoxlock.so`（370,144 B → 压缩后 190,227 B）。
+  · 嫌大 → `make-zip-lib.sh` 可以**不发 `.so`**（`noxlock.py` 自动回落
+    纯 Python，结果一样）。当前选择是发 —— 因为 CI/开发机是 x86_64 linux，
+    用得上 Rust 的类型保护。
 
 ⚠️ 产物名必须是 `libnoxlock.so`：`noxlock.so` 与 `noxlock.py` 同名，Python
 的 import 解析会把 `.so` 排在 `.py` 前面 → `import noxlock` 报
@@ -284,7 +304,7 @@ Python，所以**锁箱格式始终公开** —— `.a` 藏的是 C 实现，不
 
 ### 3.2 改测试 → 必须做反向验证
 
-`test.sh` 现有 **21 组**断言（编号 V0–V22，中间有跳号：没有 V16、V20）。
+`test.sh` 现有 **23 组**断言（编号 V0–V23，中间有跳号：没有 V16、V20）。
 **不要写死总数**：`.ncxr` 缺失、`.a` 形态都会让某些项走 skip，数字随环境
 漂移；判据是 0 失败。
 **新增"篡改/拒绝/失败"类断言时，必须验证它失败时真的会红**，
