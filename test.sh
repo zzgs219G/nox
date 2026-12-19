@@ -2038,6 +2038,23 @@ try:
     lk.Elf(so); print('BOUND 没抛')
 except Exception:
     print('BOUND-OK')
+
+# ⚠️ V23c：**所有** noxlock_* 导出都必须设 argtypes（2026-12-19 CI 踩过）
+#
+# 不设 argtypes 时 ctypes 把 Python int 当 c_int(4B) 传；x86_64 SysV ABI
+# 只有前 6 个参数走寄存器，第 7 个起走 8 字节栈槽 → 高 4 字节是垃圾。
+# derive_boot_key 有 9 个参数 → infolen 读成巨大值 → 返回 -1。
+# **aarch64（本机）前 8 个走寄存器，所以本地一路绿，只在 CI 上炸。**
+# 这条断言钉「不许再漏」。
+#
+# ⚠️ 判据必须是【运行时】的 `fn.argtypes is not None` —— 不能 grep 源码文本
+#    （2026-12-19 实测：把那行注释掉，grep 照样匹配 → 恒绿）。
+#    源函数清单从 rust 源码取（新增导出自动纳入）。
+import re
+src = open(os.path.join(guard, 'noxlock', 'src', 'lib.rs'), encoding='utf-8').read()
+rs_fns = sorted(set(re.findall(r'fn (noxlock_[a-z0-9_]+)', src)))
+miss = [n for n in rs_fns if getattr(getattr(nl._LIB, n, None), 'argtypes', None) is None]
+print('ARGTYPES-OK' if not miss else 'ARGTYPES-MISS ' + ','.join(miss))
 PYV23
 )
 _V23_RC=$?
@@ -2053,6 +2070,12 @@ else
         ok "V23b Rust ELF 解析有界（非 ELF 输入 → 抛 ElfError，不静默）"
     else
         bad "V23b Rust ELF 解析对坏输入没抛异常（静默降级）"
+    fi
+    if echo "$_V23" | grep -q '^ARGTYPES-OK'; then
+        ok "V23c noxlock_* 导出全部设了 argtypes（x86_64 栈参数不出错）"
+    else
+        bad "V23c 有 noxlock_* 没设 argtypes: $(echo "$_V23" | grep '^ARGTYPES-MISS' | cut -c1-140)"
+        echo "     → x86_64 上第 7+ 个参数走栈会读成垃圾（本地 aarch64 查不出来）" >&2
     fi
 fi
 if [ "$_V23_RC" -ne 0 ]; then

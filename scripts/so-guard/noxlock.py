@@ -62,6 +62,90 @@ BACKEND = 'rust' if _LIB is not None else 'python'
 ENABLED = _LIB is not None
 
 _U8P = ctypes.POINTER(ctypes.c_ubyte) if _LIB is not None else None
+_BUFP = ctypes.POINTER(ctypes.c_ubyte)   # 指针参数统一用这个（= c_ubyte *）
+
+if _LIB is not None:
+    # ⚠️⚠️ 必须设 argtypes/restype（2026-12-19 CI 踩过：verify 红，本地绿）
+    #
+    # ctypes 的默认转换：Python int → c_int（4 字节）；指针交给 ctypes 自动转换。
+    # 而 x86_64 SysV ABI 只有【前 6 个】整数参数走寄存器，第 7 个起走栈，
+    # 栈槽是 8 字节 → 只写 4 字节的高半是垃圾。
+    #   derive_boot_key 有 9 个参数 → info(7)/infolen(8)/out(9) 走栈
+    #   → infolen 读成巨大值 → from_utf8 失败 → 返回 -1（CI 的报错）
+    # aarch64（本机）前 8 个走寄存器，所以本地一路绿 —— 典型「只在 CI 的
+    # 架构上炸」。
+    # 修法：给每个函数声明 argtypes（size_t 用 c_size_t，u64 用 c_uint64）。
+    #
+    # ⚠️ size_t 在 64 位是 8 字节：不能写 c_uint（4 字节）。用 c_size_t。
+    _LIB.noxlock_rc4.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p]
+    _LIB.noxlock_rc4.restype = ctypes.c_int
+    _LIB.noxlock_hmac_sha256.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p]
+    _LIB.noxlock_hmac_sha256.restype = ctypes.c_int
+    _LIB.noxlock_hkdf_sha256.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p]
+    _LIB.noxlock_hkdf_sha256.restype = ctypes.c_int
+    _LIB.noxlock_ctr_xor.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ubyte, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_void_p]
+    _LIB.noxlock_ctr_xor.restype = ctypes.c_int
+    _LIB.noxlock_ctr_xor_off.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ubyte, ctypes.c_uint64,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    _LIB.noxlock_ctr_xor_off.restype = ctypes.c_int
+    _LIB.noxlock_derive_app_keys.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p]
+    _LIB.noxlock_derive_app_keys.restype = ctypes.c_int
+    _LIB.noxlock_derive_boot_key.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p]
+    _LIB.noxlock_derive_boot_key.restype = ctypes.c_int
+
+    # ELF 句柄 API：句柄是 void*（Rust 侧 *mut ElfHandle）
+    _LIB.noxlock_elf_open.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    _LIB.noxlock_elf_open.restype = ctypes.c_void_p
+    _LIB.noxlock_elf_free.argtypes = [ctypes.c_void_p]
+    _LIB.noxlock_elf_free.restype = None
+    _LIB.noxlock_elf_shnum.argtypes = [ctypes.c_void_p]
+    _LIB.noxlock_elf_shnum.restype = ctypes.c_uint64
+    _LIB.noxlock_elf_size.argtypes = [ctypes.c_void_p]
+    _LIB.noxlock_elf_size.restype = ctypes.c_uint64
+    _LIB.noxlock_elf_data.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_size_t]
+    _LIB.noxlock_elf_data.restype = ctypes.c_int
+    _LIB.noxlock_elf_header.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _LIB.noxlock_elf_header.restype = ctypes.c_int
+    _LIB.noxlock_elf_section.argtypes = [ctypes.c_void_p, ctypes.c_uint64,
+                                         ctypes.c_void_p]
+    _LIB.noxlock_elf_section.restype = ctypes.c_int
+    _LIB.noxlock_elf_secname.argtypes = [ctypes.c_void_p, ctypes.c_uint64,
+                                         ctypes.c_void_p, ctypes.c_size_t]
+    _LIB.noxlock_elf_secname.restype = ctypes.c_int
+    _LIB.noxlock_elf_find.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_size_t]
+    _LIB.noxlock_elf_find.restype = ctypes.c_int64
+    _LIB.noxlock_elf_rename.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_size_t, ctypes.c_void_p,
+                                        ctypes.c_size_t]
+    _LIB.noxlock_elf_rename.restype = ctypes.c_int
+    _LIB.noxlock_elf_resize.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.c_size_t, ctypes.c_uint64]
+    _LIB.noxlock_elf_resize.restype = ctypes.c_int
+    _LIB.noxlock_elf_read.argtypes = [ctypes.c_void_p, ctypes.c_uint64,
+                                      ctypes.c_uint64, ctypes.c_void_p]
+    _LIB.noxlock_elf_read.restype = ctypes.c_int
+    _LIB.noxlock_elf_write.argtypes = [ctypes.c_void_p, ctypes.c_uint64,
+                                       ctypes.c_void_p, ctypes.c_size_t]
+    _LIB.noxlock_elf_write.restype = ctypes.c_int
+    _LIB.noxlock_elf_errmsg.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_void_p, ctypes.c_size_t]
+    _LIB.noxlock_elf_errmsg.restype = ctypes.c_int
 
 
 def _buf(b):
