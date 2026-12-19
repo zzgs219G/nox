@@ -260,6 +260,18 @@ rm -rf scripts/so-guard/nox-lock/target/     # 或 cargo clean --manifest-path �
 `make-zip-lib.sh` / `make-zip-src.sh` 把它带进 `tools/nox.zip`，所以位置固定在
 `scripts/so-guard/`（不是 `target/release/`，那里随时会被清）。
 
+⚠️ **CI 上 noxlock 的 cargo 缓存（2026-12-19 加，`.github/workflows/release.yml`
+的 verify + build 两个 job 各一处）**：
+· 缓存 `scripts/so-guard/nox-lock/target` **+ `~/.cargo/registry`**；
+· key 带 `Cargo.lock` 的 hash，`restore-keys` 兜底同 OS 的旧缓存。
+· 实测（v0.9.102 试跑）：冷编 16.36 s → 命中后 **verify 0.69 s**。
+· ⚠️ **只缓存 target 时命中反而更慢**（7.76 s vs 未命中 2.49 s）——
+  因为 cargo 还要 `Downloaded sha2/hmac/digest/typenum` 再取包（~5 s）。
+  **registry 必须一起缓存**。
+· ⚠️ build job 那次仍 14.91 s（同 key、也命中）—— 疑因 build 先装了 NDK
+  （`ANDROID_NDK_HOME` 改了）→ fingerprint 变 → noxlock 自己重编一层。
+  **未查实**（如实记）。
+
 ⚠️ **`libnoxlock.so` 是「宿主机架构」的 cdylib，不是双 ABI**（与 `libnox.a` 不同）：
 它只被**构建机上的 Python**（ctypes）加载，从不上手机、不进 APK。
 所以本机（aarch64 Termux）编出来是 `ARM aarch64`，CI（ubuntu-latest）编出来是
