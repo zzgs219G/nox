@@ -71,10 +71,16 @@ jobs:
       # 重编」的秒级开销。
       # ⚠️ key 带 Cargo.lock 的 hash（依赖版本变了就换 key，不会拿旧依赖的
       #    target 去编新锁定的版本）；restore-keys 兜底同一 OS 的旧缓存。
+      # ⚠️ **还要带 ~/.cargo/registry** —— 实测（v0.9.102 试跑）：只缓存
+      #    target/ 时，缓存命中的那次反而更慢（7.76s vs 未命中的 2.49s），
+      #    因为 cargo 仍要「Downloaded sha2/hmac/digest/typenum」再取包
+      #    （~5s）。缓存里带上 registry 才不会白等。
       - name: 缓存 cargo target（noxlock）
         uses: actions/cache@v4
         with:
-          path: scripts/so-guard/nox-lock/target
+          path: |
+            scripts/so-guard/nox-lock/target
+            ~/.cargo/registry
           key: cargo-target-${{ runner.os }}-noxlock-${{ hashFiles('scripts/so-guard/nox-lock/Cargo.lock') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-noxlock-
@@ -249,7 +255,9 @@ jobs:
       - name: 缓存 cargo target（noxlock）
         uses: actions/cache@v4
         with:
-          path: scripts/so-guard/nox-lock/target
+          path: |
+            scripts/so-guard/nox-lock/target
+            ~/.cargo/registry
           key: cargo-target-${{ runner.os }}-noxlock-${{ hashFiles('scripts/so-guard/nox-lock/Cargo.lock') }}
           restore-keys: |
             cargo-target-${{ runner.os }}-noxlock-
