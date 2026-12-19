@@ -2083,11 +2083,24 @@ except Exception:
 # ⚠️ 判据必须是【运行时】的 `fn.argtypes is not None` —— 不能 grep 源码文本
 #    （2026-12-19 实测：把那行注释掉，grep 照样匹配 → 恒绿）。
 #    源函数清单从 rust 源码取（新增导出自动纳入）。
+#
+# ⚠️⚠️ 2026-12-19 补：`.a` 形态的发布包（make-zip-lib.sh）**不带 crate 源码**
+#    （只有 lib/<abi>/libnox.a + *.py + libnoxlock.so）→ `open(src)` 抛
+#    FileNotFoundError → 整个 python 片段退出码 1 → 后面 "_V23_RC -ne 0"
+#    直接 bad 一条 → **`.a` 形态的包跑 test.sh 必红**（CI 的 build job 会，
+#    因为它在解压出的 .a 包里跑 ./test.sh）。所以：源码不在时
+#    打 ARGTYPES-SKIP（bash 侧打印 skip + 原因），不能当成失败。
 import re
-src = open(os.path.join(guard, 'nox-lock', 'src', 'lib.rs'), encoding='utf-8').read()
-rs_fns = sorted(set(re.findall(r'fn (noxlock_[a-z0-9_]+)', src)))
-miss = [n for n in rs_fns if getattr(getattr(nl._LIB, n, None), 'argtypes', None) is None]
-print('ARGTYPES-OK' if not miss else 'ARGTYPES-MISS ' + ','.join(miss))
+_src_path = os.path.join(guard, 'nox-lock', 'src', 'lib.rs')
+if not os.path.isfile(_src_path):
+    print('ARGTYPES-SKIP 包内无 crate 源码（%s）—— `.a` 形态的分发包不带源码，'
+          '源码形态才有' % _src_path)
+else:
+    src = open(_src_path, encoding='utf-8').read()
+    rs_fns = sorted(set(re.findall(r'fn (noxlock_[a-z0-9_]+)', src)))
+    miss = [n for n in rs_fns
+            if getattr(getattr(nl._LIB, n, None), 'argtypes', None) is None]
+    print('ARGTYPES-OK' if not miss else 'ARGTYPES-MISS ' + ','.join(miss))
 PYV23
 )
 _V23_RC=$?
@@ -2106,6 +2119,8 @@ else
     fi
     if echo "$_V23" | grep -q '^ARGTYPES-OK'; then
         ok "V23c noxlock_* 导出全部设了 argtypes（x86_64 栈参数不出错）"
+    elif echo "$_V23" | grep -q '^ARGTYPES-SKIP'; then
+        skip "V23c $(echo "$_V23" | sed -n 's/^ARGTYPES-SKIP //p')"
     else
         bad "V23c 有 noxlock_* 没设 argtypes: $(echo "$_V23" | grep '^ARGTYPES-MISS' | cut -c1-140)"
         echo "     → x86_64 上第 7+ 个参数走栈会读成垃圾（本地 aarch64 查不出来）" >&2
@@ -2117,3 +2132,12 @@ fi
 
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="
+
+# ⚠️⚠️ 2026-12-19 修：**退出码**必须反映失败。
+# 此前这里没有 exit —— 无论多少 ★ 失败，test.sh 都以 0 退出。
+# 后果（实测）：CI 的 build job 里 V23c 是 ✗（结果 29 通过 2 失败），
+# 但 `./test.sh` 这步仍显示 success → 整条 release 发出去。
+# 靠"人看输出"把关 = 没有把关。
+# 保持原有输出格式不变（release-nox.sh 是 grep「失败: [1-9]」判断的，
+# 那个也照旧有效）。
+exit $([ "$FAIL" -gt 0 ] && echo 1 || echo 0)
