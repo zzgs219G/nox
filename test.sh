@@ -1047,6 +1047,39 @@ PYHEAD
             else
                 bad "V12m 追踪缺毫秒 —— 解锁链 <100ms，秒级分不清阶段边界"
             fi
+
+            # ── V24 加载来源判据必须给出**同一量级**的值（2026-12-19）──────
+            #
+            # ⚠️ 2026-12-17 的 f959890 给 ncg_load_origin 加 noinline 后，
+            #    fa[1] 从「linker 里的返回地址」变成「libnc.so 内的返回地址」
+            #    → 两个返回地址跨模块 → delta 变成两模块基址差（真机
+            #    0x373292cb8 / 0x2e6d90b70，本机 0x29315260c）→ 恒 > 0x1000
+            #    → **永远判 direct**。而当时**没有任何断言看这个值**
+            #    （68 项全绿），靠真机 tombstone 才抓到：
+            #      #01 call_constructors+244 → #02 call_constructors+636
+            #      差 0x188（needed 的实测值），日志却写「Java 主动加载」。
+            #
+            # 判据：U20 原始值必须 < 0x10000（文档实测 0x188 / 0xbb88，
+            # 两者都在 0x10000 以下）。跨模块的坏值在 10^9~10^10 量级。
+            # **不写死具体数值** —— 那是 linker 版本相关的（docs 里也如此）。
+            if grep -q 'U20 判据原始值' "$RLOG"; then
+                _u20=$(grep -m1 'U20 判据原始值' "$RLOG" \
+                       | sed -n 's/.*=[[:space:]]*\([0-9]*\).*/\1/p')
+                if [ -z "$_u20" ]; then
+                    bad "V24 U20 判据值解析不出（日志格式变了？）"
+                    grep -m1 'U20 判据原始值' "$RLOG"
+                elif [ "$_u20" -lt 65536 ]; then
+                    ok "V24 U20 判据值在同一量级（=$_u20，文档实测 0x188/0xbb88 区间）"
+                else
+                    bad "V24 U20 判据值异常大（=$_u20）—— 两个返回地址跨模块了"
+                    echo "     → 典型原因：ncg_load_origin 多了一层帧（fa[1] 落在" >&2
+                    echo "       libnc.so 内而不是 linker 内）。后果是永远判 direct。" >&2
+                    echo "     → 真机症状：tombstone 的 #01/#02 都是 call_constructors" >&2
+                    echo "       （差 0x188 = needed），ncguard_log.md 却写 direct。" >&2
+                fi
+            else
+                skip "V24 报告里没有 U20 行（本构建未产出该 trace）"
+            fi
         else
             bad "V12j 无阶段追踪记录 —— 崩溃时无法定位到具体步骤"
         fi

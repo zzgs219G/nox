@@ -135,22 +135,51 @@ extern int __android_log_print(int prio, const char *tag, const char *fmt, ...)
  *    编译器在生成代码里就已经把那个解引用做了（实测）。
  *    所以改成：**自己读 rbp 链**，链断（0x2 / 0x0）就如实 unknown(-1)，
  *    一个非法地址都不解引用。
- *    真机上 bionic 的 call_constructors 有合法帧，原判据（0x1000 阈值）不变。 */
+ *    真机上 bionic 的 call_constructors 有合法帧，原判据（0x1000 阈值）不变。
+ *
+ * ⚠️⚠️ 2026-12-19（真机 tombstone 实锤）：上面那个 noinline 修法把判据**弄坏了**
+ *    —— 它多了一层帧，于是 fa[1] 拿到的不再是 linker 里的返回地址：
+ *
+ *      fa     = 本函数（ncg_load_origin）自己的帧
+ *      fa[1]  = ncg_boot_init 的返回地址 → 落在 **libnc.so 内**
+ *      up[1]  = 再上一层的返回地址       → 落在 **linker64**
+ *
+ *    两个返回地址**跨模块** → d1-d0 = 两模块基址差（真机 0x373292cb8 /
+ *    0x2e6d90b70 / 0x37030a918，本机复现 0x29315260c）→ 恒 > 0x1000
+ *    → **永远判 direct**。实测：dex 里 nc 加载点 0 个、nativeloader 无
+ *    「Load libnc.so」行、tombstone 显示 #01/#02 都是 call_constructors
+ *    （差值 0x188 = needed），日志却打「Java 主动加载(direct)」。
+ *
+ *    修法两处（都必要，本机 bionic aarch64 实测 -O0/-O2/-Oz 一致）：
+ *      ① **跳一层**：自己的帧不算，从 ncg_boot_init 的帧开始取 ra0/ra1；
+ *      ② **只取低 32 位**：帧里的返回地址高位有垃圾位
+ *         （本机实测 up[1] = 0x00133c7068516930，高 24 位不是地址），
+ *         原来的 48 位 mask 挡不住 → 差值仍巨大。低 32 位恒为真值。
+ *    真实值（三种优化级别实测，与文档一致）：直接 dlopen = 0xbb88，
+ *    DT_NEEDED = 0x188。 */
 __attribute__((noinline))
 static int ncg_load_origin(uintptr_t *delta_out) {
-    uintptr_t *fa = (uintptr_t *)__builtin_frame_address(0);
-    void *ra0 = (void *)fa[1];                       /* 本函数的返回地址 */
-    uintptr_t *up = (uintptr_t *)fa[0];              /* 上一层的帧 */
+    /* ① 跳一层：self_fa 是本函数自己的帧，fa 才是调用者（constructor）的帧。
+     *    这一步是 2026-12-19 的修法 —— 没有它 fa[1] 落在 libnc.so 内。 */
+    uintptr_t *self_fa = (uintptr_t *)__builtin_frame_address(0);
+    uintptr_t *fa = (uintptr_t *)self_fa[0];
+    if ((uintptr_t)fa < 0x10000 || ((uintptr_t)fa & 7) != 0) {
+        if (delta_out) *delta_out = 0;
+        return -1;                                   /* 帧链断 → 如实 unknown */
+    }
+    void *ra0 = (void *)fa[1];                       /* constructor 的返回地址 */
+    uintptr_t *up = (uintptr_t *)fa[0];              /* 再上一层的帧 */
     void *ra1 = 0;
     if ((uintptr_t)up >= 0x10000 && ((uintptr_t)up & 7) == 0)
         ra1 = (void *)up[1];
-    uintptr_t d0 = ((uintptr_t)ra0) & 0x0000FFFFFFFFFFFFULL;
-    uintptr_t d1 = ((uintptr_t)ra1) & 0x0000FFFFFFFFFFFFULL;
+    /* ② 只取低 32 位：帧里高位有垃圾（实测），48 位 mask 挡不住。 */
+    uint32_t d0 = (uint32_t)(uintptr_t)ra0;
+    uint32_t d1 = (uint32_t)(uintptr_t)ra1;
     if (d0 < 0x1000 || d1 < 0x1000 || d1 < d0) {
         if (delta_out) *delta_out = 0;
         return -1;
     }
-    if (delta_out) *delta_out = d1 - d0;
+    if (delta_out) *delta_out = (uintptr_t)(d1 - d0);
     return (d1 - d0) < 0x1000 ? 1 : 0;
 }
 
