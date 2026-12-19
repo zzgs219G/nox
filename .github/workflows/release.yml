@@ -65,6 +65,20 @@ jobs:
           fi
           ls -la fixtures/sample.apk
 
+      # ── Rust cargo 缓存（2026-12-19）────────────────────────────────
+      # 为什么：noxlock 冷编 16.36s（build job 实测，要首编 sha2/hmac/digest
+      # 等依赖）/ 2.94s（verify job，已有缓存）。缓存命中后只剩「没变就不
+      # 重编」的秒级开销。
+      # ⚠️ key 带 Cargo.lock 的 hash（依赖版本变了就换 key，不会拿旧依赖的
+      #    target 去编新锁定的版本）；restore-keys 兜底同一 OS 的旧缓存。
+      - name: 缓存 cargo target（noxlock）
+        uses: actions/cache@v4
+        with:
+          path: scripts/so-guard/nox-lock/target
+          key: cargo-target-${{ runner.os }}-noxlock-${{ hashFiles('scripts/so-guard/nox-lock/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-noxlock-
+
       # 2026-12-19：编译 noxlock（锁箱器的 Rust 核心）。
       # 为什么要做：so-section-lock.py 的加密原语 + ELF 解析已接 Rust
       # （test.sh 的 V23 钉住「两边逐字节一致」+「ELF 解析有界」）。
@@ -230,6 +244,15 @@ jobs:
           SRC=$(find . -maxdepth 1 -type d -name 'amice-android-ndk-*' | head -1)
           mv "$SRC"/* . && rmdir "$SRC"
           echo "OK: 解压完成"
+
+      # ── Rust cargo 缓存（2026-12-19，与 verify job 同一 key）────────
+      - name: 缓存 cargo target（noxlock）
+        uses: actions/cache@v4
+        with:
+          path: scripts/so-guard/nox-lock/target
+          key: cargo-target-${{ runner.os }}-noxlock-${{ hashFiles('scripts/so-guard/nox-lock/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-noxlock-
 
       # 2026-12-19：编 noxlock 并随包发（只在 CI 的 x86_64-linux 上编）。
       # 包里带 .so → 消费方（ubuntu-24.04）解压后 so-section-lock.py 直接走
