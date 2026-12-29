@@ -299,9 +299,6 @@ int ncguard_str(const char *s, char *out, size_t cap) {
     if (ncg_str_geom(&lo, &hi) != 0) return -1;
     if (s < lo || s >= hi) return -1;      /* 不是本段的字符串 */
 
-    size_t n = strnlen(s, (size_t)(hi - s));
-    if (n >= cap) return -1;
-
     if (ncg_str_state == 0) {
         uintptr_t base = 0;
         char path[512];
@@ -313,19 +310,37 @@ int ncguard_str(const char *s, char *out, size_t cap) {
     }
     if (ncg_str_state == 3) return -1;     /* 已锁箱但 key 不可用：fail-closed */
     if (ncg_str_state == 1) {              /* 未锁箱（开发期）：段是明文 */
+        size_t n = strnlen(s, (size_t)(hi - s));
+        if (n >= cap) return -1;
         memcpy(out, s, n);
         out[n] = '\0';
         return 0;
     }
 
-    /* state == 2：用解锁时缓存的 key；段内偏移决定 counter 起点 */
+    /* state == 2：用解锁时缓存的 key；段内偏移决定 counter 起点。
+     * ⚠️ 2026-12-29 修（复查发现）：已锁箱时 s 指向密文，不能用 strnlen
+     *    取长度 —— 密文随机出现 0x00 会把字符串截短（概率 ~1/256/字节），
+     *    纯靠运气。改为按 cap/段尾上限整块解密后找明文 NUL。 */
+    size_t limit = (size_t)(hi - s);
+    if (limit > cap) limit = cap;
+    if (limit == 0) return -1;
     if (ncg_ctr_xor_off(ncg_str_key, NC_CTR_DOM_STR, (uint32_t)(s - lo),
                         (const uint8_t *)s, (uint8_t *)out,
-                        (uint32_t)n) != 0) {
+                        (uint32_t)limit) != 0) {
+        ncg_wipe(out, limit);
         out[0] = '\0';
         return -1;
     }
-    out[n] = '\0';
+    {
+        size_t n = 0;
+        while (n < limit && out[n] != '\0') n++;
+        if (n == limit) {
+            /* 段内/缓冲内找不到 NUL：字符串超 cap 或段尾未终止 → fail */
+            ncg_wipe(out, limit);
+            out[0] = '\0';
+            return -1;
+        }
+    }
     return 0;
 }
 
