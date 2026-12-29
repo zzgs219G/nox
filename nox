@@ -310,7 +310,7 @@ def do_build(args, workdir):
 
 
 def do_protect(args, workdir):
-    """编译 → 一级锁箱 → 二级锁箱 → 元数据清理 → strip"""
+    """编译 → 一级锁箱 →（有 .ncxs 则字符串加密）→ 二级锁箱 → 元数据清理 → strip"""
     if not args.apk:
         die('protect 需要 --apk（密钥由 APK 证书派生，这是设计不是限制）')
     if not os.path.isfile(args.apk):
@@ -333,26 +333,43 @@ def do_protect(args, workdir):
     #    等段并全部纳入。两边不一致 → MAC 不匹配 → 运行期返回 -11。
     #    （实测踩过：只锁 .ncx 时 unlock=0，带上 .ncxr 就 -11）
     sections = detect_sections(raw)
+    has_strsec = any(nm == '.ncxs' for nm, _o, _sz in _elf_sections(raw)[1])
 
     # ── 3. 一级锁箱（业务段）──
     step1 = os.path.join(workdir, 'step1.so')
-    print('[2/5] 一级锁箱（%s）' % ','.join(sections))
+    print('[2/6] 一级锁箱（%s）' % ','.join(sections))
     run([sys.executable, lock_py, raw, step1,
          '--section', ','.join(sections),
          '--from-apk', os.path.abspath(args.apk)] +
         (['--package', args.package] if args.package else []))
 
-    # ── 4. 二级锁箱（解锁本体）──
+    # ── 4. 字符串段加密（.ncxs，nox issue #4 P1-3）──
+    # 2026-12-29：此前 detect_sections 只认 .ncx/.ncxr，也不调 --strsec →
+    # 业务标了 .ncxs 跑 nox protect 会静默留下明文（违反 AGENTS §3.3）。
+    # 顺序：必须在 lock() 之后（master 已写进 .ncxhr 且是明文），
+    #       必须在 lock-head 之前（lock-head 会加密 .ncxhr/解锁本体）。
+    step_cur = step1
+    if has_strsec:
+        master_hex = _extract_master_hex(step1)
+        step_str = os.path.join(workdir, 'step_str.so')
+        print('[3/6] 字符串段加密（.ncxs）')
+        run([sys.executable, lock_py, step1, step_str, '--strsec',
+             '--master-hex', master_hex,
+             '--from-apk', os.path.abspath(args.apk)] +
+            (['--package', args.package] if args.package else []))
+        step_cur = step_str
+
+    # ── 5. 二级锁箱（解锁本体）──
     step2 = os.path.join(workdir, 'step2.so')
-    print('[3/5] 二级锁箱（unlock 本体）')
+    print('[4/6] 二级锁箱（unlock 本体）')
     # ⚠️ 必须传 --from-apk：诱饵 .ncx 要用【真证书 + 真包名】派生 k_so。
     #    不传的话诱饵 .ncx 只能用全零证书 → 攻击者拿真证书解得乱码
     #    → 立刻排除诱饵组 → 诱饵失效（2026-11-27 实测）。
-    run([sys.executable, lock_py, step1, step2, '--lock-head',
+    run([sys.executable, lock_py, step_cur, step2, '--lock-head',
          '--from-apk', os.path.abspath(args.apk)] +
         (['--package', args.package] if args.package else []))
 
-    # ── 5. 元数据清理（2026-11-06 补：此前 CLI 从未调用过 --strip-meta）──
+    # ── 6. 元数据清理（2026-11-06 补：此前 CLI 从未调用过 --strip-meta）──
     # 为什么必须有这一步：六段加密把【字节】变成了密文，但 .eh_frame 里
     # 每个 FDE 原样给出一个函数的精确起止地址。实测 nox protect 产物：
     #     .eh_frame 2108 B（70 个 FDE）+ .eh_frame_hdr 580 B
@@ -371,7 +388,7 @@ def do_protect(args, workdir):
     # ⚠️ 不许静默跳过（AGENTS.md §3.3）：这个防护曾在 CI 上"打印警告后
     #    继续"，导致连续三个月零生效。此处一律 fail-closed。
     step3 = os.path.join(workdir, 'step3.so')
-    print('[4/5] 元数据清理（.eh_frame / .comment / .debug_*）')
+    print('[5/6] 元数据清理（.eh_frame / .comment / .debug_*）')
     run([sys.executable, lock_py, step2, step3, '--strip-meta'])
 
     # ── 6. strip ──
@@ -383,7 +400,7 @@ def do_protect(args, workdir):
     out_dir = os.path.dirname(out_so)
     if out_dir and not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
-    print('[5/5] 去除符号表')
+    print('[6/6] 去除符号表')
     # ⚠️ 交叉编译时必须用【目标架构】的 strip（实测踩过）：
     #    用宿主 /usr/bin/strip 处理 ARM 产物会报
     #        Unable to recognise the architecture of the input file
@@ -502,13 +519,8 @@ def _assert_meta_clean(so_path):
             % ', '.join(leaked))
 
 
-def detect_sections(so_path):
-    """读 ELF 段表，返回所有 NC_SEC_* 加密段名（按段表顺序）。
-
-    为什么按段表顺序：MAC 是「所有段密文按顺序拼接」算的，顺序错了
-    运行期对不上。锁箱器内部用 --section 的给出顺序，运行期用段表顺序，
-    两者必须一致 —— 本函数就按段表顺序返回，天然对齐。
-    """
+def _elf_sections(so_path):
+    """读 ELF 段表，返回 (文件字节, [(段名, 文件偏移, 大小), ...])（段表顺序）。"""
     import struct
     d = open(so_path, 'rb').read()
     if d[:4] != b'\x7fELF':
@@ -527,31 +539,45 @@ def detect_sections(so_path):
 
     def shdr(i):
         o = sh_off + i * sh_es
+        name, = struct.unpack_from('<I', d, o)
         if is64:
-            name, = struct.unpack_from('<I', d, o)
+            off, = struct.unpack_from('<Q', d, o + 0x18)
             size, = struct.unpack_from('<Q', d, o + 0x20)
         else:
-            name, = struct.unpack_from('<I', d, o)
+            off, = struct.unpack_from('<I', d, o + 0x10)
             size, = struct.unpack_from('<I', d, o + 0x14)
-        return name, size
+        return name, off, size
 
-    strtab_off = shdr(sh_str)[0]  # 这里拿到的是 name 偏移，还要再取段的 offset
-    # 重新取 shstrtab 的文件偏移
     o = sh_off + sh_str * sh_es
     if is64:
         strtab_off = struct.unpack_from('<Q', d, o + 0x18)[0]
     else:
         strtab_off = struct.unpack_from('<I', d, o + 0x10)[0]
 
-    found = []
-    seen = set()
+    out = []
     for i in range(sh_num):
-        name_off, size = shdr(i)
+        name_off, off, size = shdr(i)
         end = d.find(b'\0', strtab_off + name_off)
         if end < 0:
             continue
         nm = d[strtab_off + name_off:end].decode('utf-8', 'replace')
-        # 三个业务段：.ncx 代码、.ncxr 常量表。.ncxh/.ncks/.nck 由二级锁箱处理
+        out.append((nm, off, size))
+    return d, out
+
+
+def detect_sections(so_path):
+    """读 ELF 段表，返回所有 NC_SEC_* 加密段名（按段表顺序）。
+
+    为什么按段表顺序：MAC 是「所有段密文按顺序拼接」算的，顺序错了
+    运行期对不上。锁箱器内部用 --section 的给出顺序，运行期用段表顺序，
+    两者必须一致 —— 本函数就按段表顺序返回，天然对齐。
+    ⚠️ .ncxs 不在本表里：它不参与 --section 锁箱/MAC，要走 --strsec。
+    """
+    d, secs = _elf_sections(so_path)
+    found = []
+    seen = set()
+    for nm, _off, _size in secs:
+        # 业务加密段：.ncx 代码、.ncxr 常量表。.ncxh/.ncks/.nck 由二级锁箱处理
         if nm in ('.ncx', '.ncxr') and nm not in seen:
             seen.add(nm)
             found.append(nm)
@@ -562,6 +588,17 @@ def detect_sections(so_path):
             '    __attribute__((section(".ncx"), used, retain))\n'
             '    int my_func(void) { ... }')
     return found
+
+
+def _extract_master_hex(so_path):
+    """从已一级锁箱的 so 的 .ncxhr 读 32 字节 master（--strsec 要用）。"""
+    d, secs = _elf_sections(so_path)
+    for nm, off, size in secs:
+        if nm == '.ncxhr':
+            if size < 32 or off + 32 > len(d):
+                die('产物里的 .ncxhr 段异常（size=%d）' % size)
+            return d[off:off + 32].hex()
+    die('产物缺少 .ncxhr 段 —— 一级锁箱未写入 master，无法加密 .ncxs')
 
 
 def main():

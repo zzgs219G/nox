@@ -2384,6 +2384,72 @@ PYV25
     rm -rf "$_V25"
 fi
 
+# ── V26 nox protect 自动处理 .ncxs（2026-12-29，nox issue #4 P1-3）────
+#
+# 旧 CLI：detect_sections 只认 .ncx/.ncxr，do_protect 从不调 --strsec →
+# 业务代码标了 .ncxs 跑 nox protect 后 .ncxs 仍是明文且无提示（静默降级）。
+# 判据：带 .ncxs 夹具跑 protect：产物 strings 搜不到明文串，且运行期
+# ncguard_str 能解出原串（配合 unlock 时缓存的 key）。
+echo "── V26 nox protect 自动加密 .ncxs ──"
+if [ -f "$ROOT/nox" ] && [ "$CAN_EXEC" = "1" ] && [ "$HAS_SRC" = "1" ]; then
+    _V26=$(mktemp -d)
+    cat > "$_V26/u.c" <<'V26SRC'
+#include <stddef.h>
+#include "nc_guard_layout.h"
+extern int ncguard_str(const char *s, char *out, size_t cap);
+static const char s_a[] __attribute__((section(NC_SEC_STR), used, retain))
+    = "CLI_STRSEC_OK_V1";
+__attribute__((section(".ncx"), used, retain, noinline))
+int v26_secret(int a) { return (a ^ 0x5A) * 3; }
+__attribute__((visibility("default")))
+int demo_v26_str(char *out, unsigned long cap) {
+    return ncguard_str(s_a, out, (size_t)cap);
+}
+__attribute__((visibility("default")))
+int demo_v26_secret(int a) { return v26_secret(a); }
+V26SRC
+    cat > "$_V26/drv.c" <<'V26DRV'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+int main(int c, char **v) {
+    void *h = dlopen(v[1], RTLD_NOW);
+    if (!h) { printf("OPENFAIL\n"); return 2; }
+    int (*f)(char *, unsigned long) = dlsym(h, "demo_v26_str");
+    int (*g)(int) = dlsym(h, "demo_v26_secret");
+    if (!f || !g) { printf("NOSYM\n"); return 3; }
+    char buf[128];
+    memset(buf, 0, sizeof(buf));
+    int rc = f(buf, sizeof(buf));
+    printf("%d %s %d\n", rc, buf, g(0));
+    return 0;
+}
+V26DRV
+    if ( cd "$_V26" && python3 "$ROOT/nox" protect u.c --apk "$APK" \
+            --package "$PKG_FIX" -o v26.so >v26.log 2>&1 ) \
+       && clang "$_V26/drv.c" -o "$_V26/drv" -ldl 2>>"$_V26/v26.log"; then
+        _v26plain=$(strings -a "$_V26/v26.so" | grep -c 'CLI_STRSEC_OK_V1' || true)
+        _v26has=$(readelf -SW "$_V26/v26.so" 2>/dev/null | awk '{print $2}' | grep -cxF '.ncxs' || true)
+        mkdir -p "$_V26/fake/$PKG_FIX/lib/arm64-v8a"
+        cp "$APK" "$_V26/fake/$PKG_FIX/base.apk"
+        cp "$_V26/v26.so" "$_V26/fake/$PKG_FIX/lib/arm64-v8a/libv26.so"
+        _v26run=$( cd "$_V26/fake/$PKG_FIX" && \
+            bash -c "exec -a $PKG_FIX '$_V26/drv' ./lib/arm64-v8a/libv26.so" 2>/dev/null )
+        if [ "$_v26has" = "1" ] && [ "$_v26plain" = "0" ] \
+           && [ "$_v26run" = "0 CLI_STRSEC_OK_V1 270" ]; then
+            ok "V26 nox protect 自动加密 .ncxs（明文零命中，运行期解出原串 + .ncx 代码可执行）"
+        else
+            bad "V26 protect .ncxs 失败（段=$_v26has 明文=$_v26plain 运行='$_v26run'）"
+            tail -5 "$_V26/v26.log" >&2
+        fi
+    else
+        bad "V26 nox protect 执行失败"; tail -8 "$_V26/v26.log" 2>/dev/null >&2
+    fi
+    rm -rf "$_V26"
+else
+    skip "V26 需要源码形态且可执行（.a 形态/X86 交叉产物跳过）"
+fi
+
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="
 
