@@ -2300,6 +2300,90 @@ if [ "$_V23_RC" -ne 0 ]; then
     bad "V23 python 片段退出码 $_V23_RC"; echo "$_V23" | tail -3 >&2
 fi
 
+# ── V25 armv7 内联 svc ABI（2026-12-29，nox issue #4 P0-3）───────────────
+#
+# 本机/CI 常无 NDK（ANDROID_NDK_HOME 为空），armv7 产物跑不了。
+# 但 clang 自带 armv7a 后端：用最小 freestanding 头把 nc_guard_paths.c
+# 编到汇编，验证 syscall 寄存器参数符合 ARM EABI：
+#   · 4 参 svc：r0..r3 分别绑 a0..a3（旧实现只绑 r0 → a2/a3 可被互换）
+#   · pread64：64 位偏移放偶数对齐寄存器对 r4:r5，r3 是填充 0
+#     （旧实现把偏移塞 r3 → v7a 读 APK 证书偏移随机）
+echo "── V25 armv7 内联 svc ABI（交叉编译到汇编断言）──"
+if [ "$HAS_SRC" != "1" ]; then
+    skip "V25 需要源码形态（.a 包无 .c）"
+elif ! clang --target=armv7a-linux-androideabi21 -ffreestanding -nostdinc \
+        -x c - -S -o /dev/null <<<'int x;' 2>/dev/null; then
+    skip "V25 当前 clang 不支持 armv7a 交叉目标"
+else
+    _V25=$(mktemp -d)
+    mkdir -p "$_V25/inc/sys"
+    cat > "$_V25/inc/stddef.h" <<'V25H'
+typedef __SIZE_TYPE__ size_t;
+#define NULL ((void*)0)
+V25H
+    cat > "$_V25/inc/stdint.h" <<'V25H'
+#include <stddef.h>
+typedef unsigned char uint8_t; typedef unsigned int uint32_t;
+V25H
+    cat > "$_V25/inc/string.h" <<'V25H'
+void *memcpy(void *, const void *, size_t); int strcmp(const char*, const char*);
+V25H
+    cat > "$_V25/inc/unistd.h" <<'V25H'
+int access(const char*, int); int open(const char*, int, ...);
+long pread(int, void*, size_t, long); int close(int); long lseek(int, long, int);
+#define R_OK 4
+V25H
+    cat > "$_V25/inc/fcntl.h" <<'V25H'
+#define AT_FDCWD (-100)
+#define O_RDONLY 0
+V25H
+    cat > "$_V25/inc/sys/syscall.h" <<'V25H'
+#define __NR_faccessat 334
+#define __NR_openat 322
+#define __NR_pread64 180
+#define __NR_lseek 19
+#define __NR_close 6
+V25H
+    if clang --target=armv7a-linux-androideabi21 -ffreestanding -nostdinc \
+            -I"$_V25/inc" -I"$GUARD_DIR" -S -O2 \
+            "$GUARD_DIR/nc_guard_paths.c" -o "$_V25/p.s" 2>"$_V25/cc.log"; then
+        _v25=$(python3 - "$_V25/p.s" <<'PYV25'
+import re, sys
+asm = open(sys.argv[1]).read()
+def body(sym):
+    m = re.search(r'^%s:[^\n]*\n(.*?)^\.Lfunc_end' % re.escape(sym), asm, re.S | re.M)
+    return m.group(1) if m else ''
+bad = []
+# pread64: svc 前必须看到 r4 <- off, r5=0, r3=0, r7=180；且不含用 r3 传 off
+b = body('ncg_apk_pread')
+if not b: bad.append('无 ncg_apk_pread 函数')
+else:
+    if 'svc' not in b: bad.append('pread 无 svc')
+    if not re.search(r'\bmov\s+r4,\s*r3\b', b): bad.append('pread r4 未取偏移')
+    if not re.search(r'\bmov\s+r5,\s*#0\b', b): bad.append('pread r5 未清零')
+    if not re.search(r'\bmov\s+r3,\s*#0\b', b): bad.append('pread r3 未清零(填充位)')
+    if not re.search(r'\bmovw?\s+r7,\s*#180\b', b): bad.append('pread r7≠180')
+# faccessat: R_OK=4 必须在 r2、r3=0（旧实现 a2/a3 可互换）
+b = body('ncg_apk_readable')
+if not b: bad.append('无 ncg_apk_readable 函数')
+else:
+    if not re.search(r'\bmov\s+r2,\s*#4\b', b): bad.append('faccessat r2≠R_OK')
+    if not re.search(r'\bmov\s+r3,\s*#0\b', b): bad.append('faccessat r3≠0')
+print('|'.join(bad) if bad else 'OK')
+PYV25
+)
+        if [ "$_v25" = "OK" ]; then
+            ok "V25 armv7 svc 寄存器 ABI 正确（r0..r3 绑定 / pread64 r4:r5）"
+        else
+            bad "V25 armv7 ABI 断言失败: $_v25"
+            echo "     → 4 参 svc 每个参数必须绑固定寄存器；pread64 偏移须在 r4:r5" >&2
+        fi
+    else
+        bad "V25 armv7 交叉编译失败"; head -5 "$_V25/cc.log" >&2
+    fi
+    rm -rf "$_V25"
+fi
+
 echo ""
 echo "=== 结果: $PASS 通过, $FAIL 失败 ==="
 

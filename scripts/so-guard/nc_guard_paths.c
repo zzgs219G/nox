@@ -221,14 +221,20 @@ static long ncg_svc4(long n, long a0, long a1, long a2, long a3) {
                      : "memory");
     return x0;
 #else
+    /* ⚠️ 2026-12-29（nox issue #4 P0-3）：armv7 必须把每个参数绑到固定寄存器。
+     * 原实现只绑了 r0，a1/a2/a3 用通用 "r" 约束 → 编译器可把它们放到
+     * 任意寄存器（实测 a2/a3 被互换，syscall 拿到错误参数）。 */
     register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    register long r3 __asm__("r3") = a3;
+    register long r7 __asm__("r7") = n;
     __asm__ volatile(
         "push {r7}\n\t"
-        "mov  r7, %[nr]\n\t"
         "svc  #0\n\t"
         "pop  {r7}"
         : "+r"(r0)
-        : [nr] "r"(n), "r"(a1), "r"(a2), "r"(a3)
+        : "r"(r1), "r"(r2), "r"(r3), "r"(r7)
         : "memory");
     return r0;
 #endif
@@ -277,12 +283,31 @@ int ncg_apk_open_ro(const char *path) {
 
 __attribute__((noinline, used))
 long ncg_apk_pread(int fd, void *buf, size_t n, long off) {
-    /* pread64(fd, buf, n, off)：4 个参数，用 ncg_svc4（双 ABI 已处理）。
-     * ⚠️ armv7 不支持 64 位偏移的 pread64 一次传参（ABI 差异）；
-     *    这里按 32 位截断使用 —— 本设施只用 32 位以内的包（>4GB 的 APK
-     *    不存在），并加断言防越界。 */
+    /* pread64(fd, buf, count, pos)：pos 是 64 位，ARM EABI 要求放在
+     * 偶数对齐寄存器对 r4:r5（r3 是填充），不能塞进 r3。
+     * ⚠️ 2026-12-29（nox issue #4 P0-3）：原实现把 off 传给 ncg_svc4 的
+     *    r3 → armv7 上读 APK 偏移随机（证书读错 → -13 / 不解锁）。
+     *    这里按 32 位截断（>4GB 的 APK 不存在），显式设 r4=off、r5=0。 */
     if (off < 0 || off > 0x7FFFFFFFL) return -1;
+#if defined(__arm__)
+    register long r0 __asm__("r0") = fd;
+    register long r1 __asm__("r1") = (long)buf;
+    register long r2 __asm__("r2") = (long)n;
+    register long r3 __asm__("r3") = 0;          /* 64 位参数的填充位 */
+    register long r4 __asm__("r4") = off & 0x7FFFFFFFL;
+    register long r5 __asm__("r5") = 0;
+    register long r7 __asm__("r7") = __NR_pread64;
+    __asm__ volatile(
+        "push {r7}\n\t"
+        "svc  #0\n\t"
+        "pop  {r7}"
+        : "+r"(r0)
+        : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7)
+        : "memory");
+    return r0;
+#else
     return (long)ncg_svc4(__NR_pread64, (long)fd, (long)buf, (long)n, off);
+#endif
 }
 
 __attribute__((noinline, used))
