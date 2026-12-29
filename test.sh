@@ -2021,6 +2021,56 @@ else
     rm -rf "$_V22B"
 fi
 
+# ── V22c ncg_apk_path_fault 前缀规则语义（2026-12-29，nox issue #4 P0-1）──
+#
+# 为什么不能只靠 V22b：V22b 只证明带宏编出来规则表「还在」，不证明规则
+# 真的会命中。2026-12-16 引入的 `path_len != kRules[i].len` 整串等长比较
+# 让 3 条黑名单前缀规则永不命中（真实路径比前缀长）→ fault 恒 0，
+# 反多开/虚拟空间/push 路径全部静默放行。
+# 判据：真实黑名单路径 fault≠0，合法白名单路径 fault=0，短路径不越界。
+echo "── V22c ncg_apk_path_fault 规则语义（前缀命中 / 白名单放行）──"
+if [ "$HAS_SRC" != "1" ] || [ "$CAN_EXEC" != "1" ]; then
+    skip "V22c 需要源码形态且可在宿主执行"
+else
+    _V22C=$(mktemp -d)
+    cp "$GUARD_DIR"/*.h "$_V22C"/ 2>/dev/null
+    _v22c_srcs=$(ls "$GUARD_DIR"/*.c | grep -v '/nc_guard_jni\.c$' | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    if ( cd "$_V22C" && clang -fPIC -shared -Oz -DNC_GUARD_SECTIONED \
+            -DNCG_PATH_STRICT -DNCG_PATH_TEST -I"$_V22C" \
+            $_v22c_srcs -o v22c.so ) 2>"$_V22C/cc.log"; then
+        _v22c=$(python3 - "$_V22C/v22c.so" <<'PYV22C'
+import ctypes, sys
+lib = ctypes.CDLL(sys.argv[1])
+f = lib.ncg_path_test_fault
+f.argtypes = [ctypes.c_char_p]; f.restype = ctypes.c_int
+black = [b'/data/user/0/com.x/base.apk',
+         b'/data/data/com.x/virtual/1/base.apk',
+         b'/data/local/tmp/base.apk']
+white = [b'/data/app/~~abc/com.x-zz/base.apk',
+         b'/mnt/expand/abc/com.x/base.apk',
+         b'/data/user_de/0/com.x/base.apk',
+         b'/data/user', b'/data/da', b'']
+bad = []
+for p in black:
+    if f(p) == 0: bad.append('黑名单漏放:' + p.decode())
+for p in white:
+    if f(p) != 0: bad.append('白名单误伤:' + p.decode())
+print('|'.join(bad) if bad else 'OK')
+PYV22C
+)
+        if [ "$_v22c" = "OK" ]; then
+            ok "V22c 前缀规则生效（3 条黑名单命中 / 3 条白名单放行 / 短路径安全）"
+        else
+            bad "V22c 路径规则语义失败: $_v22c"
+            echo "     → 检查 ncg_apk_path_fault 是否又用 path_len 做整串等长比较" >&2
+        fi
+    else
+        bad "V22c 编译失败（带 -DNCG_PATH_TEST）"; head -5 "$_V22C/cc.log" >&2
+    fi
+    rm -rf "$_V22C"
+fi
+
 # ── V23 noxlock（Rust 核心）：接入在位 + 双向对拍 + 有界越界拒绝 ─────────
 #
 # 2026-12-19 新增。so-section-lock.py 的加密原语 + ELF 段表解析已接 Rust

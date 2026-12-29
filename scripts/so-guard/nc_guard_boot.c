@@ -1073,10 +1073,14 @@ static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
      * 成相对路径。所以这条放行不构成实际绕过面。 */
     uint32_t bad = 0u;
     /* ⚠️ 2026-12-16 补（CNB issue #1 第 7 条）：先算长度，别读到 '\0' 之后。
-     *    原实现 `apk_path[k]` 直接读 —— 规则最长 16 字节，而 apk_path 短于它
-     *    时会读进 `'\0'` 后面的未初始化栈字节（逻辑结论不受影响，因为
-     *    全等匹配要求整串一致；但 MSAN 会红，且"读越界"本身不该留）。
-     *    ⚠️ 仍然【不早退】：长度比较也做成"不相等计数"，保持恒定时间。 */
+     *    规则最长 16 字节，而 apk_path 短于它时会读进 `'\0'` 后的未初始化
+     *    栈字节；循环里用 `k < path_len ? apk_path[k] : 0` 占位即可。
+     *
+     * ⚠️⚠️ 2026-12-29 修（nox issue #4 P0-1）：这里【不能】拿 path_len 与
+     *    rule.len 做整串等长比较 —— 规则表是前缀规则（真实路径比前缀长），
+     *    加长度相等判断会让 3 条黑名单永不命中、fault 恒 0（反多开全失效）。
+     *    只比前 len 字节即可；路径比规则短时，`k < path_len ? ... : 0` 使
+     *    diff 非零（规则字节 XOR 0x5A 后不含 0），不会误命中。 */
     size_t path_len = 0;
     while (apk_path[path_len] != '\0') path_len++;
 
@@ -1088,8 +1092,6 @@ static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
          * ⚠️ 必须用计数而不是布尔：布尔会被编译器折成早退分支，
          *    留下一条可 patch 的条件跳转（本轮首版就是这么错的）。 */
         uint32_t diff = 0;
-        /* 长度不等 → 直接记 diff 非零（不读越界字节） */
-        diff |= (uint32_t)((path_len != (size_t)kRules[i].len) ? 1u : 0u);
         for (int k = 0; k < kRules[i].len; k++) {
             /* k < len ≤ path_len 时才读；否则用 0 占位（diff 已非零） */
             uint8_t c = (k < (int)path_len) ? (uint8_t)apk_path[k] : (uint8_t)0;
@@ -1105,6 +1107,18 @@ static void ncg_apk_path_fault(const char *apk_path, uint8_t fault[8]) {
     for (int i = 0; i < 8; i++)
         fault[i] = (uint8_t)((bad >> ((i & 3) * 8)) & 0xFF);
 }
+
+#ifdef NCG_PATH_TEST
+/* 宿主测试入口（test.sh V22c）：生产构建不定义 NCG_PATH_TEST，不编进来。 */
+__attribute__((visibility("default"), noinline))
+int ncg_path_test_fault(const char *apk_path) {
+    uint8_t f[8];
+    ncg_apk_path_fault(apk_path, f);
+    int nz = 0;
+    for (int i = 0; i < 8; i++) nz |= f[i];
+    return nz;
+}
+#endif
 
 
 /* 定位自身 APK 路径。两条来源：
