@@ -632,6 +632,8 @@ __attribute__((noinline))
 int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
     /* soname：so_path 的最后一段（可能是 "libnc.so"，也可能是
      * ".../dexJar.jar!/lib/arm64-v8a/libnc.so" 的 "libnc.so"） */
+    static const char kProcRoot[] = "/proc/self/root";
+    const size_t prl = sizeof(kProcRoot) - 1;      /* 15 */
     const char *slash = strrchr(so_path, '/');
     const char *soname = slash ? slash + 1 : so_path;
     size_t snl = strlen(soname);
@@ -680,18 +682,22 @@ int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
             if (bad) continue;
 
             size_t l = (size_t)(after - start);
-            if (l == 0 || l >= cap - 12) continue;
+            /* ⚠️ 2026-12-29 修（nox issue #4 P1-1）：原先按 12 字节前缀算，
+             *    实际 "/proc/self/root" 是 15 字节 → 超长路径会写越界 1~4 B。
+             *    统一按 sizeof(kProcRoot)-1 计算，并同时校验 rc/out 容量。 */
+            if (l == 0 || l + 1 > cap) continue;
 
             /* ① /proc/self/root 前缀（SELinux 下更稳） */
-            static const char kProcRoot[] = "/proc/self/root";
-            char rc[600];
-            memcpy(rc, kProcRoot, sizeof(kProcRoot) - 1);
-            memcpy(rc + sizeof(kProcRoot) - 1, start, l);
-            rc[sizeof(kProcRoot) - 1 + l] = 0;
-            if (ncg_apk_readable(rc) == 0) {
-                memcpy(out, rc, sizeof(kProcRoot) - 1 + l + 1);
-                hit = 0;
-                break;
+            if (prl + l + 1 <= 600 && prl + l + 1 <= cap) {
+                char rc[600];
+                memcpy(rc, kProcRoot, prl);
+                memcpy(rc + prl, start, l);
+                rc[prl + l] = 0;
+                if (ncg_apk_readable(rc) == 0) {
+                    memcpy(out, rc, prl + l + 1);
+                    hit = 0;
+                    break;
+                }
             }
             /* ② 原路径 */
             memcpy(out, start, l);

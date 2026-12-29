@@ -563,12 +563,15 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
         dirlen = (size_t)(lib - so_use);
         bl = sizeof(kBase) - 1;
 
-        /* ① /proc/self/root 前缀：SELinux 下对 /data/app 更稳（同第一线） */
-        if (dirlen + 10 + bl + 1 < sizeof(rootcand)) {
-            static const char kProcRoot[] = "/proc/self/root";
-            memcpy(rootcand, kProcRoot, sizeof(kProcRoot) - 1);
-            memcpy(rootcand + sizeof(kProcRoot) - 1, so_use, dirlen);
-            memcpy(rootcand + sizeof(kProcRoot) - 1 + dirlen, kBase, bl + 1);
+        /* ① /proc/self/root 前缀：SELinux 下对 /data/app 更稳（同第一线）
+         * ⚠️ 2026-12-29 修（nox issue #4 P1-1）：前缀实际 15 字节，原条件按
+         *    10 字节算 → 超长路径写 rootcand[544] 可越界 1~4 B。 */
+        static const char kProcRoot[] = "/proc/self/root";
+        const size_t prl = sizeof(kProcRoot) - 1;
+        if (dirlen + bl + 1 <= sizeof(rootcand) - prl) {
+            memcpy(rootcand, kProcRoot, prl);
+            memcpy(rootcand + prl, so_use, dirlen);
+            memcpy(rootcand + prl + dirlen, kBase, bl + 1);
             {
                 int _r = ncg_apk_readable(rootcand);
                 ncg_trace_i(NCG_TR_U1_ROOTCAND, (long long)_r);
