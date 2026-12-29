@@ -2182,8 +2182,11 @@ int ncguard_unlock(void) {
              * 用于对照锁箱侧的 --section 段数（不一致则 MAC 必失败）。 */
             int rnseg = 0;
             {
-                static const char *names[] = {NC_SEC_VMP2, NC_SEC_VMPBC2,
-                                              NC_SEC_CODE, NC_SEC_CONST};
+                /* ⚠️ 2026-12-29 修（nox issue #4 P1-2）：只数真正参与
+                 * 解密/验 MAC 的 .ncx/.ncxr。.nct/.ncv 不加密（见
+                 * ncg_head_unlock 的 segs[] 构造），原来把它们算进来
+                 * 会让报告写「4 段全部解密」而实际只有 2 段。 */
+                static const char *names[] = {NC_SEC_CODE, NC_SEC_CONST};
                 unsigned int ni;
                 for (ni = 0; ni < sizeof(names) / sizeof(names[0]); ni++) {
                     ncg_shdr_t t;
