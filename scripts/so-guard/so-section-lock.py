@@ -580,17 +580,19 @@ def apk_first_signer_cert_sha256(apk_path: str) -> bytes:
         fsize = f.tell()
         if fsize < 64:
             raise ElfError('APK 过小: %d' % fsize)
-        # 1) EOCD：尾部前 64KB 反向找 PK\x05\x06
+        # 1) EOCD：一次读尾部最多 64KB+，用 rfind 找最后一个 PK\x05\x06
+        # ⚠️ 2026-12-29（nox issue #4 P2-1）：原实现逐字节 seek+read
+        #    （最坏 64K 次 syscall）；C 侧已改一次读尾部，Python 侧同步。
         search = max(0, fsize - 65557)
-        pos = fsize - 22
-        while pos >= search:
-            f.seek(pos)
-            eocd = f.read(22)
-            if eocd[:4] == b'PK\x05\x06':
-                break
-            pos -= 1
-        else:
+        f.seek(search)
+        tail = f.read(fsize - search)
+        # 候选起点必须 <= fsize-22（留足 22 字节 EOCD），与旧循环一致
+        idx = tail.rfind(b'PK\x05\x06')
+        while idx > len(tail) - 22:
+            idx = tail.rfind(b'PK\x05\x06', 0, idx)
+        if idx < 0:
             raise ElfError('未找到 EOCD')
+        eocd = tail[idx:idx + 22]
         cd_off = _s.unpack('<I', eocd[16:20])[0]
         if cd_off < 32 or cd_off >= fsize:
             raise ElfError('CD 偏移非法: %d' % cd_off)
@@ -2062,6 +2064,32 @@ def _is_prologue_at(text: bytes, off: int) -> bool:
     return False
 
 
+def _prologue_offsets(text: bytes) -> list:
+    """返回 .text 中所有函数序言偏移（4 字节对齐）。
+
+    ⚠️ 2026-12-29（nox issue #4 P2-2）：逐 4 字节调 _is_prologue_at + 
+    struct.unpack_from 太慢（实测 ~550ms/300KB，每次打包都跑）。改为一次
+    struct.unpack 出全部小端 word 后整数掩码比对，语义与原实现一致
+    （扫描范围同 range(0, max(1, len-16), 4)）。
+    """
+    import struct as _s
+    n = len(text)
+    if n < 4:
+        return []
+    end = max(1, n - 16)
+    count = (end + 3) // 4
+    if count > n // 4:
+        count = n // 4
+    if count <= 0:
+        return []
+    words = _s.unpack_from('<%dI' % count, text, 0)
+    out = []
+    for i, w in enumerate(words):
+        if (w & 0xFFC07FFF) == 0xA9807BFD or (w & 0xFF8003FF) == 0xD10003FF:
+            out.append(i * 4)
+    return out
+
+
 def _pick_code_region(text: bytes, want: int, seed: int) -> bytes:
     """从 .text 里挑一段【由真实函数体拼成】的 want 字节。
 
@@ -2088,8 +2116,7 @@ def _pick_code_region(text: bytes, want: int, seed: int) -> bytes:
     if want <= 0:
         return b''
 
-    cands = [o for o in range(0, max(1, len(text) - 16), 4)
-             if _is_prologue_at(text, o)]
+    cands = _prologue_offsets(text)
     if not cands:
         # 没有任何序言签名（异常情况）：整段循环填充，至少是真实指令字节
         if len(text) >= want:
