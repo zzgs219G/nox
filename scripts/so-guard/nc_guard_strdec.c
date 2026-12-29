@@ -38,9 +38,18 @@
  *    `.ncxh` 里的 ncg_find_section / ncg_resolve_self 在解锁前是密文，
  *    调它们 = 执行密文 = SIGILL（AGENTS.md §2.1，本项目已踩过两次）。
  *    所以这里只用 .text 可用的：ncg_elf_hdr / ncg_elf_shdr / dladdr / ksha256。
- * ⚠️ 只能在 ncguard_unlock() 完成【之后】调用（需要 master 已解锁）。
- * ⚠️ 未锁箱（开发期）时 master 全零 → 退化为 memcpy（段本就是明文），
- *    与其它机制的"未锁即明文"语义一致。
+ * ⚠️ 运行期使用前提：ncguard_unlock() 解锁成功时由 prepare 派生并缓存
+ *    一次 key（master 随后按"用后即毁"清零）。本文件不再每次调用都去读
+ *    APK 证书重派生（nox issue #4 P1-4）。
+ * ⚠️ 未锁箱（开发期）时 master 全零 → 真正读文件的 `.nar` 判定为未锁 →
+ *    退化为 memcpy（段本就是明文）。
+ * ⚠️⚠️ 2026-12-29 修（nox issue #4 P0-2）：原实现把「master 全零」当作
+ *    「未锁箱」，但 unlock 成功后 master 被清零 → ncguard_str 把 .ncxs
+ *    密文当明文返回成功（fail-open）。现在：
+ *      · 状态 2（prepare 成功后缓存 key）→ 正常解密
+ *      · 状态 1（确认未锁箱）→ 明文直通（开发期）
+ *      · 状态 3（已锁箱但 key 不可用）或状态 0 且文件带锁箱 magic
+ *        → 返回 -1（fail-closed，绝不返回密文冒充明文）
  *
  * ═══ 边界（如实）═══════════════════════════════════════════════════
  *
@@ -159,6 +168,123 @@ static int ncg_str_cert_pkg(const char *so_path, uint8_t *der,
     return 0;
 }
 
+/* ── 一次性 key 缓存 + 段几何缓存（2026-12-29）────────────────────────
+ *
+ * state:
+ *   0 = 尚未确定（prepare 未跑或未锁箱）→ 首次调用按文件 magic 判锁
+ *   1 = 确认未锁箱 → 段内本来就是明文
+ *   2 = key 就绪 → 用缓存的 16B key 解密
+ *   3 = 已锁箱但 key 不可用 → fail-closed
+ *
+ * ⚠️ state/key 在 unlock 成功（同步 constructor(50)）内写完，早于业务代码；
+ *    运行期只读，不存在并发写。
+ * ⚠️ 几何缓存避免每次 ncguard_str 都 dladdr + open so + 扫段表（P1-4）。
+ */
+static uint8_t ncg_str_key[16];
+static uint8_t ncg_str_state;
+static uintptr_t ncg_str_base;
+static uint64_t ncg_str_addr;
+static uint64_t ncg_str_size;
+static int ncg_str_sec_ok;
+
+__attribute__((noinline))
+static int ncg_str_geom(const char **lo, const char **hi) {
+    if (!ncg_str_sec_ok) {
+        uintptr_t base = 0;
+        char path[512];
+        if (ncg_str_self((const void *)&ncguard_str, &base, path,
+                         sizeof(path)) != 0) {
+            return -1;
+        }
+        ncg_shdr_t sh;
+        if (ncg_str_find_sec(path, NC_SEC_STR, &sh) != 0) return -1;
+        if (sh.size == 0 || (sh.flags & SHF_ALLOC) == 0) return -1;
+        ncg_str_base = base;
+        ncg_str_addr = sh.addr;
+        ncg_str_size = sh.size;
+        ncg_str_sec_ok = 1;
+    }
+    *lo = (const char *)(ncg_str_base + ncg_str_addr);
+    *hi = *lo + ncg_str_size;
+    return 0;
+}
+
+__attribute__((noinline))
+static int ncg_str_sec_magic(const char *path, const char *secname,
+                             const uint8_t seed[8]) {
+    ncg_shdr_t sh;
+    if (ncg_str_find_sec(path, secname, &sh) != 0 || sh.size < 8) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    uint8_t b[8];
+    ssize_t got = pread(fd, b, sizeof(b), (off_t)sh.offset);
+    close(fd);
+    return got == 8 && ncg_magic_ok(b, seed);
+}
+
+/* 文件是否带锁箱 magic（.ncks 在 lock_head 后置位；.nck 在 lock 后置位）。
+ * 只要任一命中就绝不能把 .ncxs 当明文。 */
+__attribute__((noinline))
+static int ncg_str_is_locked(const char *path) {
+    static const uint8_t kSeedStub[8] = NC_SEED_STUB_INIT;
+    static const uint8_t kSeedSlot[8] = NC_SEED_SLOT_INIT;
+    return ncg_str_sec_magic(path, NC_SEC_STUBSLOT, kSeedStub)
+        || ncg_str_sec_magic(path, NC_SEC_SLOT, kSeedSlot);
+}
+
+/* 解锁成功时（master 清零前）由 ncguard_unlock 调一次。
+ * 派生并缓存 .ncxs 的 key；失败只置 fail-closed 态，不影响解锁本身。 */
+int ncguard_str_prepare(const uint8_t master[32]) {
+    if (!master) return -1;
+    uint8_t acc = 0;
+    for (int i = 0; i < 32; i++) acc |= master[i];
+    if (acc == 0) return -1;               /* 未锁箱：留给首次调用按 magic 判 */
+
+    uintptr_t base = 0;
+    char path[512];
+    if (ncg_str_self((const void *)&ncguard_str_prepare, &base, path,
+                     sizeof(path)) != 0) {
+        ncg_str_state = 3;
+        return -1;
+    }
+    ncg_shdr_t sh;
+    if (ncg_str_find_sec(path, NC_SEC_STR, &sh) != 0) {
+        /* 产物没有 .ncxs：无需 key；若有人误调 ncguard_str 也会在找段处失败 */
+        ncg_str_state = 3;
+        return -1;
+    }
+    if (sh.size == 0 || (sh.flags & SHF_ALLOC) == 0) {
+        ncg_str_state = 3;
+        return -1;
+    }
+    if (!ncg_str_sec_ok) {
+        ncg_str_base = base;
+        ncg_str_addr = sh.addr;
+        ncg_str_size = sh.size;
+        ncg_str_sec_ok = 1;
+    }
+
+    uint8_t der[1536];
+    size_t der_len = 0;
+    char pkg[128];
+    uint8_t cert_sha[32];
+    uint8_t key[16];
+    int ok = 0;
+    if (ncg_str_cert_pkg(path, der, &der_len, pkg, sizeof(pkg)) == 0) {
+        ksha256(der, der_len, cert_sha);
+        if (ncg_derive_k_str_from_cert(master, cert_sha, pkg, key) == 0) {
+            memcpy(ncg_str_key, key, sizeof(ncg_str_key));
+            ok = 1;
+        }
+    }
+    ncg_wipe(der, sizeof(der));
+    ncg_wipe(cert_sha, sizeof(cert_sha));
+    ncg_wipe(key, sizeof(key));
+    ncg_wipe(pkg, sizeof(pkg));
+    ncg_str_state = ok ? 2 : 3;
+    return ok ? 0 : -1;
+}
+
 /* 把 .ncxs 里从 s 开始的字符串解密到 out（含 NUL）。
  *
  * 返回 0 成功 / -1 失败。失败时 out 为空串，绝不返回半解密内容 ——
@@ -169,65 +295,37 @@ int ncguard_str(const char *s, char *out, size_t cap) {
     if (!s || !out || cap == 0) return -1;
     out[0] = '\0';
 
-    uintptr_t base = 0;
-    char path[512];
-    if (ncg_str_self((const void *)&ncguard_str, &base, path,
-                     sizeof(path)) != 0) {
-        return -1;
-    }
-
-    ncg_shdr_t sh;
-    if (ncg_str_find_sec(path, NC_SEC_STR, &sh) != 0) return -1;
-    if (sh.size == 0 || (sh.flags & SHF_ALLOC) == 0) return -1;
-
-    const char *lo = (const char *)(base + sh.addr);
-    const char *hi = lo + sh.size;
+    const char *lo = NULL, *hi = NULL;
+    if (ncg_str_geom(&lo, &hi) != 0) return -1;
     if (s < lo || s >= hi) return -1;      /* 不是本段的字符串 */
 
     size_t n = strnlen(s, (size_t)(hi - s));
     if (n >= cap) return -1;
 
-    /* 先取 master：它由 unlock 写进 .ncxhr，全零 = 未锁 */
-    ncg_shdr_t ro;
-    if (ncg_str_find_sec(path, NC_SEC_HEADRO, &ro) != 0 || ro.size < 32) {
-        return -1;
+    if (ncg_str_state == 0) {
+        uintptr_t base = 0;
+        char path[512];
+        if (ncg_str_self((const void *)&ncguard_str, &base, path,
+                         sizeof(path)) != 0) {
+            return -1;
+        }
+        ncg_str_state = ncg_str_is_locked(path) ? 3 : 1;
     }
-    const uint8_t *master = (const uint8_t *)(base + ro.addr);
-    uint8_t acc = 0;
-    for (int i = 0; i < 32; i++) acc |= master[i];
-    if (acc == 0) {
-        /* 未锁（开发期）：段本来就是明文 */
+    if (ncg_str_state == 3) return -1;     /* 已锁箱但 key 不可用：fail-closed */
+    if (ncg_str_state == 1) {              /* 未锁箱（开发期）：段是明文 */
         memcpy(out, s, n);
         out[n] = '\0';
         return 0;
     }
 
-    uint8_t der[1536];
-    size_t der_len = 0;
-    char pkg[128];
-    if (ncg_str_cert_pkg(path, der, &der_len, pkg, sizeof(pkg)) != 0) {
-        ncg_wipe(der, sizeof(der));
-        return -1;
-    }
-    uint8_t cert_sha[32];
-    ksha256(der, der_len, cert_sha);
-    ncg_wipe(der, sizeof(der));
-
-    uint8_t key[16];
-    int krc = ncg_derive_k_str_from_cert(master, cert_sha, pkg, key);
-    ncg_wipe(cert_sha, sizeof(cert_sha));
-    if (krc != 0) { out[0] = '\0'; return -1; }
-
-    /* 段内偏移决定 counter 起点 —— 必须精确，否则解出乱码 */
-    if (ncg_ctr_xor_off(key, NC_CTR_DOM_STR, (uint32_t)(s - lo),
+    /* state == 2：用解锁时缓存的 key；段内偏移决定 counter 起点 */
+    if (ncg_ctr_xor_off(ncg_str_key, NC_CTR_DOM_STR, (uint32_t)(s - lo),
                         (const uint8_t *)s, (uint8_t *)out,
                         (uint32_t)n) != 0) {
-        ncg_wipe(key, sizeof(key));
         out[0] = '\0';
         return -1;
     }
     out[n] = '\0';
-    ncg_wipe(key, sizeof(key));
     return 0;
 }
 

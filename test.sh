@@ -1720,6 +1720,126 @@ else
     skip "V19c 需要源码形态与参考产物"
 fi
 
+# ── V19d ncguard_str 运行期（2026-12-29，nox issue #4 P0-2/P1-4）──────
+#
+# 为什么必须真跑：V19a 只对拍算法、V19b 只看静态密文，运行期路径
+# `grep ncguard_str test.sh` 此前为 0。而 unlock 成功后 master 被清零，
+# 旧 ncguard_str 把「master 全零」当未锁箱 → 把 .ncxs 密文当明文返回
+# 成功（fail-open）；且每次调用都重读 APK 证书重派生 key。
+# 判据：
+#   a) 未锁箱 raw.so：ncguard_str 返回 0 且得到原文明文（开发期退化）
+#   b) lock + --strsec + --lock-head：dlopen 后调 ncguard_str 仍返回 0
+#      且得到原文明文（master 已清，靠 unlock 时缓存的 key）
+#   c) 已锁箱但拿不到 APK（unlock 失败/无 key）：必须返回 -1 且 out 为空
+#      （fail-closed，绝不把密文当明文）
+echo "── V19d ncguard_str 运行期（锁后 master 清零 / fail-closed）──"
+if [ "$HAS_SRC" = "1" ] && [ "$CAN_EXEC" = "1" ]; then
+    _V19E=$(mktemp -d)
+    cat > "$_V19E/s.c" <<'V19DSRC'
+#include <stddef.h>
+#include "nc_guard_layout.h"
+extern int ncguard_str(const char *s, char *out, size_t cap);
+static const char s_a[] __attribute__((section(NC_SEC_STR), used, retain))
+    = "RUNTIME_STR_OK_V1";
+__attribute__((visibility("default"), noinline))
+int demo_v19d_str(char *out, unsigned long cap) {
+    return ncguard_str(s_a, out, (size_t)cap);
+}
+V19DSRC
+    cat > "$_V19E/drv.c" <<'V19DDRV'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int c, char **v) {
+    void *h = dlopen(v[1], RTLD_NOW);
+    if (!h) { printf("OPENFAIL\n"); return 2; }
+    int (*f)(char *, unsigned long) = dlsym(h, "demo_v19d_str");
+    if (!f) { printf("NOSYM\n"); return 3; }
+    /* P1-4：解锁后再删掉 APK —— 必须仍能解，证明用的是 unlock 时缓存的
+     * key，不是每次调用都重新读 APK 证书派生。 */
+    if (c > 2 && strcmp(v[2], "--unlink-apk") == 0) unlink("base.apk");
+    char buf[128];
+    memset(buf, 0, sizeof(buf));
+    int rc = f(buf, sizeof(buf));
+    printf("%d %s\n", rc, buf);
+    return 0;
+}
+V19DDRV
+    _srcs=$(ls "$GUARD_DIR"/*.c | grep -v '/nc_guard_jni\.c$' | tr '\n' ' ')
+    # shellcheck disable=SC2086
+    if clang -fPIC -shared -Oz -DNC_GUARD_SECTIONED -DNCGUARD_DEBUG_REPORT \
+            -I"$GUARD_DIR" "$_V19E/s.c" $_srcs -o "$_V19E/raw.so" \
+            >"$_V19E/b.log" 2>&1 \
+       && clang "$_V19E/drv.c" -o "$_V19E/drv" -ldl 2>>"$_V19E/b.log"; then
+        mkdir -p "$_V19E/fake/$PKG_FIX/lib/arm64-v8a"
+        cp "$APK" "$_V19E/fake/$PKG_FIX/base.apk"
+        # a) 未锁箱：明文直通
+        cp "$_V19E/raw.so" "$_V19E/fake/$PKG_FIX/lib/arm64-v8a/libv19d.so"
+        _r_unlocked=$( cd "$_V19E/fake/$PKG_FIX" && \
+            bash -c "exec -a $PKG_FIX '$_V19E/drv' ./lib/arm64-v8a/libv19d.so" 2>/dev/null )
+        if [ "$_r_unlocked" = "0 RUNTIME_STR_OK_V1" ]; then
+            ok "V19d-a 未锁箱 ncguard_str 退化为明文（rc=0，原串）"
+        else
+            bad "V19d-a 未锁箱行为异常: '$_r_unlocked'（期望 '0 RUNTIME_STR_OK_V1'）"
+        fi
+        # b) lock -> strsec -> lock-head
+        if python3 "$LOCK" "$_V19E/raw.so" "$_V19E/a.so" --section .ncx \
+                --from-apk "$APK" --package "$PKG_FIX" >"$_V19E/a.log" 2>&1; then
+            _m=$(python3 - "$_V19E/a.so" <<'PYV19M'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+sh = struct.unpack_from('<Q', d, 0x28)[0]
+es = struct.unpack_from('<H', d, 0x3a)[0]
+en = struct.unpack_from('<H', d, 0x3c)[0]
+si = struct.unpack_from('<H', d, 0x3e)[0]
+def hdr(i): return struct.unpack_from('<IIQQQQ', d, sh + i * es)
+so = hdr(si)[4]
+for i in range(en):
+    s = hdr(i)
+    n = d[so + s[0]: d.index(b'\0', so + s[0])].decode('latin1')
+    if n == '.ncxhr':
+        print(d[s[4]:s[4]+32].hex()); break
+PYV19M
+)
+            if [ -n "$_m" ] \
+               && python3 "$LOCK" "$_V19E/a.so" "$_V19E/b.so" --strsec \
+                    --master-hex "$_m" --from-apk "$APK" \
+                    --package "$PKG_FIX" >"$_V19E/b2.log" 2>&1 \
+               && python3 "$LOCK" "$_V19E/b.so" "$_V19E/c.so" --lock-head \
+                    >"$_V19E/c.log" 2>&1; then
+                _n=$(strings -a "$_V19E/c.so" | grep -c 'RUNTIME_STR_OK_V1' || true)
+                cp "$_V19E/c.so" "$_V19E/fake/$PKG_FIX/lib/arm64-v8a/libv19d.so"
+                _r_locked=$( cd "$_V19E/fake/$PKG_FIX" && \
+                    bash -c "exec -a $PKG_FIX '$_V19E/drv' ./lib/arm64-v8a/libv19d.so --unlink-apk" 2>/dev/null )
+                if [ "$_n" = "0" ] && [ "$_r_locked" = "0 RUNTIME_STR_OK_V1" ]; then
+                    ok "V19d-b 锁箱后 master 已清 + APK 已删，ncguard_str 仍解出原串（key 缓存生效）"
+                else
+                    bad "V19d-b 锁箱运行期失败（strings=$_n，输出 '$_r_locked'，期望 '0 RUNTIME_STR_OK_V1'）"
+                fi
+                # c) 拿不到 APK（unlock 失败，无缓存 key）→ fail-closed
+                rm -f "$_V19E/fake/$PKG_FIX/base.apk"
+                _r_nokey=$( cd "$_V19E/fake/$PKG_FIX" && \
+                    bash -c "exec -a $PKG_FIX '$_V19E/drv' ./lib/arm64-v8a/libv19d.so" 2>/dev/null )
+                if [ "$_r_nokey" = "-1 " ]; then
+                    ok "V19d-c 已锁但无 key → ncguard_str fail-closed（rc=-1，out 空）"
+                else
+                    bad "V19d-c fail-closed 断言失败: '$_r_nokey'（期望 '-1 '）"
+                fi
+            else
+                bad "V19d 测例 strsec/lock-head 失败"; tail -5 "$_V19E/b2.log" "$_V19E/c.log" 2>/dev/null
+            fi
+        else
+            bad "V19d 测例一级锁箱失败"; tail -5 "$_V19E/a.log" 2>/dev/null
+        fi
+    else
+        bad "V19d 编译失败"; tail -5 "$_V19E/b.log" 2>/dev/null
+    fi
+    rm -rf "$_V19E"
+else
+    skip "V19d 需要源码形态且可执行（.a 形态/X86 交叉产物跳过）"
+fi
+
 # ── V17 路径密文 × 生产拼接同源断言（2026-11-25 新增）──────────────────
 # 为什么单独一组且不走逃生口：
 #   v0.9.50（拼接双写 /files）与 v0.9.51（counter 位宽跨块错位）两个

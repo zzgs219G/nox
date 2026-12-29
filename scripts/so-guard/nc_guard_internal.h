@@ -400,6 +400,13 @@ long ncg_apk_pread(int fd, void *buf, size_t n, long off);
 long ncg_apk_fsize(int fd);
 int ncg_apk_close(int fd);
 
+/* ── 字符串段解密（nc_guard_strdec.c，.text）────────────────────────
+ * ncguard_str_prepare 由 ncguard_unlock 在 master 清零前调用一次（缓存 key）；
+ * ncguard_str 运行期只用缓存，绝不在已锁但无 key 时把密文当明文返回。 */
+int ncguard_str_prepare(const uint8_t master[32]);
+int ncguard_str(const char *s, char *out, size_t cap);
+void ncguard_str_wipe(char *buf, size_t cap);
+
 /* 日志路径拼接（纯函数，2026-11-25 抽出供宿主测试直接断言；
  * boundary：v0.9.50 双写 /files 与 v0.9.51 counter 跨块错位
  * 都发生在这段生产拼接上，而 V12 逃生口从不经过）。 */

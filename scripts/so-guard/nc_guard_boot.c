@@ -2193,6 +2193,14 @@ int ncguard_unlock(void) {
 
     if (rc == 0) {
         done = 1;
+        /* 2026-12-29（nox issue #4 P0-2/P1-4）：字符串段 key 在 master
+         * 清零前派生并缓存一次；否则 master 清掉后 ncguard_str 会把
+         * .ncxs 密文当明文返回（fail-open），且每次调用都重读 APK。 */
+        {
+            uint8_t acc_m = 0;
+            for (int i = 0; i < 32; i++) acc_m |= ncg_master[i];
+            if (acc_m != 0) (void)ncguard_str_prepare(ncg_master);
+        }
         /* 提交二（2026-10-30）：基线已由 ncg_head_unlock 采集完毕，
          * 此处启动周期校验线程（sigcheck-only 组合的唯一检测来源）。
          * 必须在 rc==0 之后：未解锁时 .ncx 是密文，CRC 比对没有意义。 */
