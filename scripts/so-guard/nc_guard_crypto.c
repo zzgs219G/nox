@@ -415,11 +415,11 @@ void ncguard_stub_recover(const char *so_path, uintptr_t base) {
  *      ncg_magic_ok   报告 0x3f858  魔数比对
  *      ncg_rd32       报告 0x3fc80  varint 读取
  *
- * ⚠️ 为什么没迁 ncg_ctr_xor（报告 0x402f8 decodeBits）：
- *    它是解 .ncxh 的必需函数。实测把它迁入本文件后 CI 的 V7 崩了
- *    （执行结果空，期望 153）——.ncxh 解不开 → ncg_head_unlock 执行
- *    密文 → SIGILL。本地 clang 21 不复现，CI 的 clang 18 复现，
- *    属跨编译器差异，未定位到具体指令。**先不迁，等能真机验证再说。**
+ * ⚠️ 2026-12-29 注释修正（nox issue #4 P3-1）：ncg_ctr_xor 最终已迁入
+ *    本文件（见下方 625 行，随本文件被 VMP 覆盖）；「先不迁」已过时。
+ *    迁移过程：首次迁入曾致 CI V7 崩（clang 18 不复现/未定位），后续
+ *    保留迁移并按 12/12 VMP 清单验证通过，本文件现含 ncg_ctr_xor 与
+ *    ncg_ctr_xor_off 两个变体。
  *
  * ⚠️ 迁入后必须仍在 .text（明文段）：stub 阶段 .ncxh 尚未解密时就要调用。
  */

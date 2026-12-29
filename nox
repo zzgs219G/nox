@@ -135,6 +135,7 @@ CFLAGS_BASE = [
     '-fPIC', '-shared', '-Oz',
     '-fvisibility=hidden',
     '-fno-ident',
+    '-fno-omit-frame-pointer',  # ncg_load_origin 读 rbp 链（缺它崩过两次，nox #4 P3-5）
     '-ffunction-sections', '-fdata-sections',
     '-DNC_GUARD_SECTIONED',
     # ⚠️ 2026-12-16 加（CNB issue #1 第 2 条）：`NCG_PATH_STRICT` 是

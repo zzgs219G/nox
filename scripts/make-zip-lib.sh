@@ -37,7 +37,7 @@ OUT="dist/nox-${VER}.zip"
 #   -fno-ident                 去编译器指纹
 #   -ffunction/data-sections   配消费方 --gc-sections 瘦身
 #   -DNC_GUARD_SECTIONED       启用段标记（不加则 __attribute__((section)) 不生效）
-CFLAGS="-fPIC -fvisibility=hidden -fno-ident -Oz \
+CFLAGS="-fPIC -fvisibility=hidden -fno-ident -fno-omit-frame-pointer -Oz \
         -ffunction-sections -fdata-sections -DNC_GUARD_SECTIONED \
         -DNCG_PATH_STRICT \
         -I$GUARD"

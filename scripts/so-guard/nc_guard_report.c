@@ -162,6 +162,18 @@ typedef struct {
     uint32_t flags;
 } rp_seg_t;
 
+/* 小端按字节组装（避免未对齐指针强转 UB；nox issue #4 P3-3）。 */
+static uint16_t rp_rd16(const unsigned char *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static uint32_t rp_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rp_rd64(const unsigned char *p) {
+    return (uint64_t)rp_rd32(p) | ((uint64_t)rp_rd32(p + 4) << 32);
+}
+
 static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
     unsigned char eh[64];
     int fd;
@@ -184,15 +196,15 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
     }
     cls = eh[4];
     if (cls == 2) {          /* ELF64 */
-        shoff = *(const uint64_t *)(eh + 0x28);
-        shent = *(const uint16_t *)(eh + 0x3a);
-        shnum = *(const uint16_t *)(eh + 0x3c);
-        str_idx = *(const uint16_t *)(eh + 0x3e);
+        shoff = rp_rd64(eh + 0x28);
+        shent = rp_rd16(eh + 0x3a);
+        shnum = rp_rd16(eh + 0x3c);
+        str_idx = rp_rd16(eh + 0x3e);
     } else {                 /* ELF32 */
-        shoff = *(const uint32_t *)(eh + 0x20);
-        shent = *(const uint16_t *)(eh + 0x2e);
-        shnum = *(const uint16_t *)(eh + 0x30);
-        str_idx = *(const uint16_t *)(eh + 0x32);
+        shoff = rp_rd32(eh + 0x20);
+        shent = rp_rd16(eh + 0x2e);
+        shnum = rp_rd16(eh + 0x30);
+        str_idx = rp_rd16(eh + 0x32);
     }
     if (shnum == 0 || shnum > 128 || shent < (cls == 2 ? 64u : 40u)) {
         close(fd); return -1;
@@ -207,11 +219,11 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
     if (str_idx < shnum) {
         const unsigned char *e = tab + (size_t)str_idx * shent;
         if (cls == 2) {
-            str_off = *(const uint64_t *)(e + 0x18);
-            str_size = *(const uint64_t *)(e + 0x20);
+            str_off = rp_rd64(e + 0x18);
+            str_size = rp_rd64(e + 0x20);
         } else {
-            str_off = *(const uint32_t *)(e + 0x10);
-            str_size = *(const uint32_t *)(e + 0x14);
+            str_off = rp_rd32(e + 0x10);
+            str_size = rp_rd32(e + 0x14);
         }
     }
     if (str_size > 0 && str_size < 65536) {
@@ -233,17 +245,17 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
              *    曾把 flags 读成 @4（那是 type）→ 权限列全错（.ncx 显示 -w-），
              *    而 type 值 1 恰好等于 SHF_WRITE 的 bit → 看起来像"可写"，
              *    极难发现。2026-11-13 实测修正。 */
-            name_off = *(const uint32_t *)(e + 0x00);
-            fl = *(const uint32_t *)(e + 0x08);
-            a = *(const uint64_t *)(e + 0x10);
-            off = *(const uint64_t *)(e + 0x18);
-            sz = *(const uint64_t *)(e + 0x20);
+            name_off = rp_rd32(e + 0x00);
+            fl = rp_rd32(e + 0x08);
+            a = rp_rd64(e + 0x10);
+            off = rp_rd64(e + 0x18);
+            sz = rp_rd64(e + 0x20);
         } else {
-            name_off = *(const uint32_t *)(e + 0x00);
-            fl = *(const uint32_t *)(e + 0x08);
-            a = *(const uint32_t *)(e + 0x0c);
-            off = *(const uint32_t *)(e + 0x10);
-            sz = *(const uint32_t *)(e + 0x14);
+            name_off = rp_rd32(e + 0x00);
+            fl = rp_rd32(e + 0x08);
+            a = rp_rd32(e + 0x0c);
+            off = rp_rd32(e + 0x10);
+            sz = rp_rd32(e + 0x14);
         }
         if (sz == 0 || !strtab || name_off >= str_size) continue;
         if (strcmp((const char *)strtab + name_off, want) != 0) continue;
