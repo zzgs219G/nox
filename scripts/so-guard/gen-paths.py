@@ -41,6 +41,13 @@ PATHS = [
     # 2026-11-25：多用户/工作资料下 /storage/emulated/0 不是当前用户，
     # /storage/self/primary 才是（真机实测指向对应用户）。
     (6, "primary", b"/storage/self/primary"),
+    # 2026-12-29（nox issue #4 P3-5）：.rodata 残留明文字面量全部收进密文表
+    (7, "procroot", b"/proc/self/root"),
+    (8, "baseapk", b"base.apk"),
+    (9, "slashbaseapk", b"/base.apk"),
+    (10, "slashlib", b"/lib/"),
+    (11, "libncso", b"libnc.so"),
+    (12, "androiddir", b"/Android/"),
 ]
 
 

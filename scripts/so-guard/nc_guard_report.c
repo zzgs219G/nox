@@ -188,11 +188,13 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
     unsigned int str_idx = 0;
 
     if (!so_path || !want || !out) return -1;
-    fd = open(so_path, O_RDONLY);
+    fd = ncg_apk_open_ro(so_path);
     if (fd < 0) return -1;
-    if (read(fd, eh, sizeof(eh)) != (ssize_t)sizeof(eh)) { close(fd); return -1; }
+    if (ncg_apk_pread(fd, eh, sizeof(eh), 0) != (long)sizeof(eh)) {
+        ncg_apk_close(fd); return -1;
+    }
     if (eh[0] != 0x7f || eh[1] != 'E' || eh[2] != 'L' || eh[3] != 'F') {
-        close(fd); return -1;
+        ncg_apk_close(fd); return -1;
     }
     cls = eh[4];
     if (cls == 2) {          /* ELF64 */
@@ -207,13 +209,13 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
         str_idx = rp_rd16(eh + 0x32);
     }
     if (shnum == 0 || shnum > 128 || shent < (cls == 2 ? 64u : 40u)) {
-        close(fd); return -1;
+        ncg_apk_close(fd); return -1;
     }
     tab = (unsigned char *)malloc((size_t)shent * shnum);
-    if (!tab) { close(fd); return -1; }
-    if (lseek(fd, (off_t)shoff, SEEK_SET) < 0 ||
-        read(fd, tab, (size_t)shent * shnum) != (ssize_t)((size_t)shent * shnum)) {
-        free(tab); close(fd); return -1;
+    if (!tab) { ncg_apk_close(fd); return -1; }
+    if (ncg_apk_pread(fd, tab, (size_t)shent * shnum, (long)shoff)
+        != (long)((size_t)shent * shnum)) {
+        free(tab); ncg_apk_close(fd); return -1;
     }
     /* 先取 strtab */
     if (str_idx < shnum) {
@@ -228,8 +230,8 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
     }
     if (str_size > 0 && str_size < 65536) {
         strtab = (unsigned char *)malloc((size_t)str_size);
-        if (strtab && lseek(fd, (off_t)str_off, SEEK_SET) >= 0 &&
-            read(fd, strtab, (size_t)str_size) == (ssize_t)str_size) {
+        if (strtab && ncg_apk_pread(fd, strtab, (size_t)str_size,
+                                    (long)str_off) == (long)str_size) {
             /* ok */
         } else {
             free(strtab); strtab = NULL;
@@ -267,7 +269,7 @@ static int rp_read_shdr(const char *so_path, const char *want, rp_seg_t *out) {
     }
     if (strtab) free(strtab);
     free(tab);
-    close(fd);
+    ncg_apk_close(fd);
     return found ? 0 : -1;
 }
 
@@ -320,17 +322,16 @@ static int32_t rp_seg_entropy_file(const char *so_path, const rp_seg_t *sg) {
     int32_t h;
 
     if (n == 0) return -1;
-    fd = open(so_path, O_RDONLY);
+    fd = ncg_apk_open_ro(so_path);
     if (fd < 0) return -1;
     p = (unsigned char *)malloc(n);
-    if (!p) { close(fd); return -1; }
-    if (lseek(fd, (off_t)sg->offset, SEEK_SET) < 0 ||
-        read(fd, p, n) != (ssize_t)n) {
-        free(p); close(fd); return -1;
+    if (!p) { ncg_apk_close(fd); return -1; }
+    if (ncg_apk_pread(fd, p, n, (long)sg->offset) != (long)n) {
+        free(p); ncg_apk_close(fd); return -1;
     }
     h = rp_entropy_fx(p, n);
     free(p);
-    close(fd);
+    ncg_apk_close(fd);
     return h;
 }
 
@@ -450,12 +451,11 @@ static int rp_tiny_verdict(const char *so_path, const rp_seg_t *sg,
         memcpy(buf, m, n);
         got = 1;
     } else {
-        int fd = open(so_path, O_RDONLY);
+        int fd = ncg_apk_open_ro(so_path);
         if (fd >= 0) {
-            if (lseek(fd, (off_t)sg->offset, SEEK_SET) >= 0 &&
-                read(fd, buf, n) == (ssize_t)n)
+            if (ncg_apk_pread(fd, buf, n, (long)sg->offset) == (long)n)
                 got = 1;
-            close(fd);
+            ncg_apk_close(fd);
         }
     }
     if (!got) return RPT_T_UNREADABLE;
@@ -838,11 +838,15 @@ static int ncg_ext_root(char *out, size_t cap) {
     }
     if (ncg_path_s(NCG_PATH_ANDDATA, emulated, sizeof(emulated))) {
         /* ANDDATA 形如 "/storage/emulated/0/Android/data/" —— 砍掉后半段 */
-        char *p = strstr(emulated, "/Android/");
-        if (p) {
-            *p = '\0';
-            snprintf(out, cap, "%s", emulated);
-            return 0;
+        char _ad[16];
+        const char *_ads = ncg_path_s(NCG_PATH_ANDROIDDIR, _ad, sizeof(_ad));
+        if (_ads) {
+            char *p = strstr(emulated, _ads);
+            if (p) {
+                *p = '\0';
+                snprintf(out, cap, "%s", emulated);
+                return 0;
+            }
         }
     }
     return -1;
@@ -856,12 +860,17 @@ int ncg_report_log_path(char *out, size_t cap, const char *pkg) {
     if (!out || !pkg || !*pkg || cap < 64) return -1;
     if (!ncg_path_s(NCG_PATH_ANDDATA, anddata, sizeof(anddata))) return -1;
     if (!ncg_path_s(NCG_PATH_LOGNAME, logname, sizeof(logname))) return -1;
-    /* 根路径动态化（2026-11-25）：把 anddata 里的写死根换成实测的那一个 */
+    /* 根路径动态化（2026-11-25）：把 anddata 里的写死根换成实测的那一个。
+     * 2026-12-29（P3-5）：后缀从已解密的 ANDDATA 切出来，不再留
+     * "%s/Android/data/" 明文格式串。 */
     if (ncg_ext_root(root, sizeof(root)) == 0) {
-        char dynamic[512];
-        snprintf(dynamic, sizeof(dynamic), "%s/Android/data/", root);
-        if (strlen(dynamic) + strlen(pkg) + strlen(logname) + 1 > cap) return -1;
-        snprintf(out, cap, "%s%s%s", dynamic, pkg, logname);
+        char _ad[16];
+        const char *_ads = ncg_path_s(NCG_PATH_ANDROIDDIR, _ad, sizeof(_ad));
+        const char *suf = _ads ? strstr(anddata, _ads) : NULL;
+        if (!suf) return -1;
+        if (strlen(root) + strlen(suf) + strlen(pkg) + strlen(logname) + 1
+            > cap) return -1;
+        snprintf(out, cap, "%s%s%s%s", root, suf, pkg, logname);
         return 0;
     }
     if (strlen(anddata) + strlen(pkg) + strlen(logname) + 1 > cap) return -1;

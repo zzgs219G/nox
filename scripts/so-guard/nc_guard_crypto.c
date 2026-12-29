@@ -461,7 +461,7 @@ uint32_t ncg_rd32(const volatile unsigned char *p) {
  *
  * ⚠️ 迁入前先做了两处改造，否则 VMP 会因寄存器预算跳过它们：
  *   ncg_self_pkg       char buf[256]  → 128
- *   ncg_find_apk_path  static buf[8192] → 512（line[600] 累积逻辑不变）
+ *   ncg_find_apk_path  static buf[8192] → 512（line[1024] 累积逻辑不变）
  * 实测 23 通过 0 失败，行为未变。
  *
  * ⚠️ 必须在 .text（明文）：stub 阶段就要用它定位 APK 读证书。 */
@@ -544,16 +544,22 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
          *   ".../dexJar.jar!/base.apk" —— 必然不存在。
          *   先用 maps 反查真实 so 路径，拼出来的 base.apk 才对。
          *   （失败也无妨：下面两条候选各有 readable 校验，会自然 fail-closed） */
-        char real_so[600];
+        char real_so[1024];
         const char *so_use = so_path;
         if (ncg_stub_realpath_from_maps(so_path, real_so, sizeof(real_so)) == 0)
             so_use = real_so;
 
-        const char *lib = strstr(so_use, "/lib/");
-        char cand[512];
-        char rootcand[544];
+        char _lb[16];
+        const char *_lbs = ncg_path_s(NCG_PATH_LIBSLASH, _lb, sizeof(_lb));
+        if (!_lbs) return -1;
+        const char *lib = strstr(so_use, _lbs);
+        char cand[1024];
+        char rootcand[1040];
         size_t dirlen, bl;
-        static const char kBase[] = "/base.apk";
+        char _base[16];
+        const char *_bases = ncg_path_s(NCG_PATH_SLASHBASEAPK, _base,
+                                        sizeof(_base));
+        if (!_bases) return -1;
 
         ncg_trace_s(NCG_TR_U1_SO_PATH, so_path);
         if (!lib) {
@@ -561,17 +567,19 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
             return -1;
         }
         dirlen = (size_t)(lib - so_use);
-        bl = sizeof(kBase) - 1;
+        bl = strlen(_bases);
 
         /* ① /proc/self/root 前缀：SELinux 下对 /data/app 更稳（同第一线）
-         * ⚠️ 2026-12-29 修（nox issue #4 P1-1）：前缀实际 15 字节，原条件按
-         *    10 字节算 → 超长路径写 rootcand[544] 可越界 1~4 B。 */
-        static const char kProcRoot[] = "/proc/self/root";
-        const size_t prl = sizeof(kProcRoot) - 1;
+         * ⚠️ 2026-12-29 修（nox issue #4 P1-1）：前缀按实际长度计算，
+         *    路径字面量走密文表（P3-5），不再进 .rodata。 */
+        char _pr[24];
+        const char *_prs = ncg_path_s(NCG_PATH_PROCROOT, _pr, sizeof(_pr));
+        if (!_prs) return -1;
+        const size_t prl = strlen(_prs);
         if (dirlen + bl + 1 <= sizeof(rootcand) - prl) {
-            memcpy(rootcand, kProcRoot, prl);
+            memcpy(rootcand, _prs, prl);
             memcpy(rootcand + prl, so_use, dirlen);
-            memcpy(rootcand + prl + dirlen, kBase, bl + 1);
+            memcpy(rootcand + prl + dirlen, _bases, bl + 1);
             {
                 int _r = ncg_apk_readable(rootcand);
                 ncg_trace_i(NCG_TR_U1_ROOTCAND, (long long)_r);
@@ -585,7 +593,7 @@ int ncg_find_apk_path(const char *so_path, char *out, size_t cap) {
         /* ② 原路径 */
         if (dirlen + bl + 1 <= sizeof(cand)) {
             memcpy(cand, so_use, dirlen);
-            memcpy(cand + dirlen, kBase, bl + 1);
+            memcpy(cand + dirlen, _bases, bl + 1);
             {
                 int _r = ncg_apk_readable(cand);
                 ncg_trace_i(NCG_TR_U1_PLAINCAND, (long long)_r);

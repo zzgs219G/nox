@@ -91,14 +91,14 @@ __attribute__((noinline))
 static int ncg_str_find_sec(const char *so_path, const char *name,
                             ncg_shdr_t *out) {
     if (!so_path || !name || !out) return -1;
-    int fd = open(so_path, O_RDONLY);
+    int fd = ncg_apk_open_ro(so_path);
     if (fd < 0) return -1;
 
     uint8_t cls;
     uint64_t shoff;
     uint16_t shnum, shstrndx, shentsize;
     if (ncg_elf_hdr(fd, &cls, &shoff, &shnum, &shstrndx, &shentsize) != 0) {
-        close(fd);
+        ncg_apk_close(fd);
         return -1;
     }
 
@@ -106,7 +106,7 @@ static int ncg_str_find_sec(const char *so_path, const char *name,
     ncg_shdr_t strsh;
     if (ncg_elf_shdr(fd, cls, shoff, shentsize, shstrndx, &strsh) != 0
         || strsh.size == 0 || strsh.size > (1u << 20)) {
-        close(fd);
+        ncg_apk_close(fd);
         return -1;
     }
 
@@ -118,8 +118,8 @@ static int ncg_str_find_sec(const char *so_path, const char *name,
     for (uint16_t i = 0; i < shnum; i++) {
         if (ncg_elf_shdr(fd, cls, shoff, shentsize, i, &sh) != 0) break;
         if (sh.name_off >= strsh.size) continue;
-        off_t off = (off_t)(strsh.offset + sh.name_off);
-        ssize_t n = pread(fd, nm, sizeof(nm) - 1, off);
+        long off = (long)(strsh.offset + sh.name_off);
+        long n = ncg_apk_pread(fd, nm, sizeof(nm) - 1, off);
         if (n <= 0) continue;
         nm[n] = '\0';
         /* 只比到第一个 NUL：段名不会跨过它 */
@@ -129,7 +129,7 @@ static int ncg_str_find_sec(const char *so_path, const char *name,
             break;
         }
     }
-    close(fd);
+    ncg_apk_close(fd);
     return found;
 }
 
@@ -160,7 +160,7 @@ static int ncg_str_self(const void *addr, uintptr_t *base, char *path,
 __attribute__((noinline))
 static int ncg_str_cert_pkg(const char *so_path, uint8_t *der,
                             size_t *der_len, char *pkg, size_t pkgcap) {
-    char apk_path[512];
+    char apk_path[1024];
     apk_path[0] = '\0';
     if (ncg_find_apk_path(so_path, apk_path, sizeof(apk_path)) != 0) return -12;
     if (ncg_apk_first_cert_der(apk_path, der, 1536, der_len) != 0) return -13;
@@ -191,7 +191,7 @@ __attribute__((noinline))
 static int ncg_str_geom(const char **lo, const char **hi) {
     if (!ncg_str_sec_ok) {
         uintptr_t base = 0;
-        char path[512];
+        char path[1024];
         if (ncg_str_self((const void *)&ncguard_str, &base, path,
                          sizeof(path)) != 0) {
             return -1;
@@ -214,11 +214,11 @@ static int ncg_str_sec_magic(const char *path, const char *secname,
                              const uint8_t seed[8]) {
     ncg_shdr_t sh;
     if (ncg_str_find_sec(path, secname, &sh) != 0 || sh.size < 8) return 0;
-    int fd = open(path, O_RDONLY);
+    int fd = ncg_apk_open_ro(path);
     if (fd < 0) return 0;
     uint8_t b[8];
-    ssize_t got = pread(fd, b, sizeof(b), (off_t)sh.offset);
-    close(fd);
+    long got = ncg_apk_pread(fd, b, sizeof(b), (long)sh.offset);
+    ncg_apk_close(fd);
     return got == 8 && ncg_magic_ok(b, seed);
 }
 
@@ -241,7 +241,7 @@ int ncguard_str_prepare(const uint8_t master[32]) {
     if (acc == 0) return -1;               /* 未锁箱：留给首次调用按 magic 判 */
 
     uintptr_t base = 0;
-    char path[512];
+    char path[1024];
     if (ncg_str_self((const void *)&ncguard_str_prepare, &base, path,
                      sizeof(path)) != 0) {
         ncg_str_state = 3;
@@ -301,7 +301,7 @@ int ncguard_str(const char *s, char *out, size_t cap) {
 
     if (ncg_str_state == 0) {
         uintptr_t base = 0;
-        char path[512];
+        char path[1024];
         if (ncg_str_self((const void *)&ncguard_str, &base, path,
                          sizeof(path)) != 0) {
             return -1;

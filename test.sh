@@ -359,12 +359,16 @@ fi
 # ── V4 路径明文不可见 ──
 echo "── V4 路径明文 ──"
 if [ -f l1.so ]; then
-    n1=$(strings -n 6 l1.so | grep -cF "/proc/self/cmdline" || true)
-    n2=$(strings -n 6 l1.so | grep -cF "/proc/self/maps" || true)
-    if [ "$n1" = "0" ] && [ "$n2" = "0" ]; then
-        ok "V4 路径明文零命中"
+    _v4bad=""
+    for _v4s in "/proc/self/cmdline" "/proc/self/maps" "/proc/self/root" \
+               "base.apk" "/lib/" "libnc.so" "/Android/"; do
+        _v4n=$(strings -n 5 l1.so | grep -cF "$_v4s" || true)
+        [ "$_v4n" = "0" ] || _v4bad="$_v4bad $_v4s=$_v4n"
+    done
+    if [ -z "$_v4bad" ]; then
+        ok "V4 路径明文零命中（cmdline/maps/root/base.apk/libnc.so/Android）"
     else
-        bad "V4 路径明文残留（cmdline=$n1 maps=$n2）"
+        bad "V4 路径明文残留:$_v4bad"
     fi
 else
     skip "V4 无锁箱产物"
@@ -1876,7 +1880,7 @@ fi
 #   真机 bug，宿主测试全绿 —— V12 走 NCG_REPORT_PATH 逃生口提前 return，
 #   而两个 bug 都只在生产拼接段里。教训：逃生口逻辑与生产路径不同源，
 #   本组直接踩【生产路径的两个函数】：
-#     V17a ncg_path_s 六条解码对拍（含 33B 跨块 anddata）← counter 位宽
+#     V17a ncg_path_s 13 条解码对拍（含 33B 跨块 anddata）← counter 位宽
 #     V17b ncg_report_log_path 拼接形态断言             ← 双写 /files
 echo "── V17 路径 × 生产拼接同源断言 ──"
 if [ "$HAS_SRC" != "1" ]; then
@@ -1891,12 +1895,13 @@ else
 #include <string.h>
 typedef const char *(*path_s_fn)(int, char *, size_t);
 typedef int (*logpath_fn)(char *, size_t, const char *);
-static const char *expect[7] = {
+static const char *expect[13] = {
     "/proc/self/cmdline", "/proc/self/maps",
     "/storage/emulated/0/xixin_debug",
     "/storage/emulated/0/Android/data/",   /* 33 字节：跨块，位宽 bug 只在这里现形 */
     "/files/ncguard_log.md", "NCG_REPORT_PATH",
-    "/storage/self/primary"                /* 2026-11-25：多用户下的当前用户主存储 */
+    "/storage/self/primary",               /* 2026-11-25：多用户下的当前用户主存储 */
+    "/proc/self/root", "base.apk", "/base.apk", "/lib/", "libnc.so", "/Android/"
 };
 int main(int c, char **v) {
     char buf[64], out[192];
@@ -1906,7 +1911,7 @@ int main(int c, char **v) {
     path_s_fn ps = (path_s_fn)dlsym(h, "ncg_path_s");
     logpath_fn lp = (logpath_fn)dlsym(h, "ncg_report_log_path");
     if (!ps)  { printf("NOSYM_PATH\n"); return 3; }
-    for (i = 0; i < 7; i++) {
+    for (i = 0; i < 13; i++) {
         buf[0] = '\0';
         if (!ps(i, buf, sizeof(buf)) || strcmp(buf, expect[i]) != 0) {
             printf("PATH_MISMATCH id=%d got=%s\n", i, buf);
@@ -1931,7 +1936,7 @@ V17DRV
     if clang "$W/v17drv.c" -o "$W/v17drv" -ldl 2>"$W/v17drv.log"; then
         R17="$("$W/v17drv" "$W/raw.so" 2>&1 || true)"
         if [ "$R17" = "V17_OK" ]; then
-            ok "V17a 路径六条解码对拍全部一致（含 33B 跨块 counter 位宽）"
+            ok "V17a 路径 13 条解码对拍全部一致（含 33B 跨块 counter 位宽）"
             ok "V17b 生产拼接形态正确（anddata+pkg+logname，无双写 /files）"
         else
             bad "V17 生产路径断言失败: $R17"

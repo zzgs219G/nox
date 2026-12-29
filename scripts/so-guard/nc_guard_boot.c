@@ -539,14 +539,14 @@ int ncg_elf_hdr(int fd, uint8_t *cls_out, uint64_t *shoff,
                        uint16_t *shnum, uint16_t *shstrndx,
                        uint16_t *shentsize) {
     unsigned char id[EI_NIDENT];
-    if (pread(fd, id, sizeof(id), 0) != (ssize_t)sizeof(id)) return -1;
+    if (ncg_apk_pread(fd, id, sizeof(id), 0) != (long)sizeof(id)) return -1;
     if (memcmp(id, ELFMAG, SELFMAG) != 0) return -1;
     /* EI_DATA=2 是大端，本设施只支持小端（Android 全 ABI 都是小端） */
     if (id[EI_DATA] != ELFDATA2LSB) return -1;
 
     if (id[EI_CLASS] == ELFCLASS64) {
         Elf64_Ehdr eh;
-        if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) return -1;
+        if (ncg_apk_pread(fd, &eh, sizeof(eh), 0) != (long)sizeof(eh)) return -1;
         *cls_out = 64;
         *shoff = eh.e_shoff;
         *shnum = eh.e_shnum;
@@ -555,7 +555,7 @@ int ncg_elf_hdr(int fd, uint8_t *cls_out, uint64_t *shoff,
         if (*shentsize != sizeof(Elf64_Shdr)) return -1;
     } else if (id[EI_CLASS] == ELFCLASS32) {
         Elf32_Ehdr eh;
-        if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) return -1;
+        if (ncg_apk_pread(fd, &eh, sizeof(eh), 0) != (long)sizeof(eh)) return -1;
         *cls_out = 32;
         *shoff = eh.e_shoff;
         *shnum = eh.e_shnum;
@@ -575,7 +575,7 @@ int ncg_elf_shdr(int fd, uint8_t cls, uint64_t shoff,
     off_t at = (off_t)shoff + (off_t)i * (off_t)shentsize;
     if (cls == 64) {
         Elf64_Shdr sh;
-        if (pread(fd, &sh, sizeof(sh), at) != (ssize_t)sizeof(sh)) return -1;
+        if (ncg_apk_pread(fd, &sh, sizeof(sh), (long)at) != (long)sizeof(sh)) return -1;
         out->addr = sh.sh_addr;
         out->offset = sh.sh_offset;
         out->size = sh.sh_size;
@@ -583,7 +583,7 @@ int ncg_elf_shdr(int fd, uint8_t cls, uint64_t shoff,
         out->flags = (uint32_t)sh.sh_flags;
     } else {
         Elf32_Shdr sh;
-        if (pread(fd, &sh, sizeof(sh), at) != (ssize_t)sizeof(sh)) return -1;
+        if (ncg_apk_pread(fd, &sh, sizeof(sh), (long)at) != (long)sizeof(sh)) return -1;
         out->addr = sh.sh_addr;
         out->offset = sh.sh_offset;
         out->size = sh.sh_size;
@@ -632,8 +632,10 @@ __attribute__((noinline))
 int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
     /* soname：so_path 的最后一段（可能是 "libnc.so"，也可能是
      * ".../dexJar.jar!/lib/arm64-v8a/libnc.so" 的 "libnc.so"） */
-    static const char kProcRoot[] = "/proc/self/root";
-    const size_t prl = sizeof(kProcRoot) - 1;      /* 15 */
+    char _pr[24];
+    const char *_prs = ncg_path_s(NCG_PATH_PROCROOT, _pr, sizeof(_pr));
+    if (!_prs) return -1;
+    const size_t prl = strlen(_prs);
     const char *slash = strrchr(so_path, '/');
     const char *soname = slash ? slash + 1 : so_path;
     size_t snl = strlen(soname);
@@ -651,9 +653,9 @@ int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
      * .bss 变大 → .ncxhr/.ncxr 与 .bss 的页面归属变 →
      * ncg_page_has_writable_neighbor 判定变 → SIGILL，而崩溃点完全不
      * 指向"多了一个数组"。K-10 的修法就是【放栈上】。
-     * 512B 很小（本函数已有 char line[600] 在栈上），改栈上零风险。 */
+     * 512B 很小（本函数已有 char line[1024] 在栈上），改栈上零风险。 */
     char buf[512];
-    char line[600];
+    char line[1024];
     size_t ll = 0;
     ssize_t n;
     int hit = -1;
@@ -690,7 +692,7 @@ int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
             /* ① /proc/self/root 前缀（SELinux 下更稳） */
             if (prl + l + 1 <= 600 && prl + l + 1 <= cap) {
                 char rc[600];
-                memcpy(rc, kProcRoot, prl);
+                memcpy(rc, _prs, prl);
                 memcpy(rc + prl, start, l);
                 rc[prl + l] = 0;
                 if (ncg_apk_readable(rc) == 0) {
@@ -711,7 +713,7 @@ int ncg_stub_realpath_from_maps(const char *so_path, char *out, size_t cap) {
 
 __attribute__((noinline))
 int ncg_stub_find_text(const char *so_path, ncg_shdr_t *out) {
-    int fd = open(so_path, O_RDONLY);
+    int fd = ncg_apk_open_ro(so_path);
     /* ⚠️ 2026-12-10：open 失败时先尝试从 maps 反查真实路径。
      * 触发场景：从 jar 内 / 其它 namespace 加载（见上方长注释）。
      * 这是【唯一】能让「多份映射各自解锁」成立的路径 —— 少了它，
@@ -723,12 +725,12 @@ int ncg_stub_find_text(const char *so_path, ncg_shdr_t *out) {
          * 用既有 NCG_TR_U1_SO_PATH / NCG_TR_U1_ROOTCAND_OK 两个 id 承载，
          * 不新增枚举（改枚举要同步 gen-trace.py，代价大于收益）。 */
         ncg_trace_s(NCG_TR_U1_SO_PATH, so_path);
-        char real[600];
+        char real[1024];
         int rr = ncg_stub_realpath_from_maps(so_path, real, sizeof(real));
         ncg_trace_i(NCG_TR_U1_ROOTCAND, (long long)rr);
         if (rr == 0) {
             ncg_trace_s(NCG_TR_U1_ROOTCAND_OK, real);
-            fd = open(real, O_RDONLY);
+            fd = ncg_apk_open_ro(real);
             ncg_trace_i(NCG_TR_U1_PLAINCAND, (long long)fd);
         }
     }
@@ -737,11 +739,11 @@ int ncg_stub_find_text(const char *so_path, ncg_shdr_t *out) {
     uint64_t shoff;
     uint16_t shnum, shstrndx, shentsize;
     if (ncg_elf_hdr(fd, &cls, &shoff, &shnum, &shstrndx, &shentsize) != 0) {
-        close(fd); return -1;
+        ncg_apk_close(fd); return -1;
     }
     ncg_shdr_t shstr;
     if (ncg_elf_shdr(fd, cls, shoff, shentsize, shstrndx, &shstr) != 0) {
-        close(fd); return -1;
+        ncg_apk_close(fd); return -1;
     }
 
     char name[16];
@@ -750,13 +752,13 @@ int ncg_stub_find_text(const char *so_path, ncg_shdr_t *out) {
         ncg_shdr_t sh;
         if (ncg_elf_shdr(fd, cls, shoff, shentsize, i, &sh) != 0) break;
         if (sh.name_off >= shstr.size) continue;
-        ssize_t n = pread(fd, name, sizeof(name) - 1,
-                          (off_t)shstr.offset + sh.name_off);
+        long n = ncg_apk_pread(fd, name, sizeof(name) - 1,
+                               (long)(shstr.offset + sh.name_off));
         if (n <= 0) continue;
         name[n] = 0;
-        if (strcmp(name, ".text") == 0) { *out = sh; close(fd); return 0; }
+        if (strcmp(name, ".text") == 0) { *out = sh; ncg_apk_close(fd); return 0; }
     }
-    close(fd);
+    ncg_apk_close(fd);
     return -1;
 }
 
@@ -869,23 +871,23 @@ static int ncg_page_has_writable_neighbor(const char *so_path, uint64_t sh_addr,
      *   ② 用「页内偏移」比 → 页内偏移相等 ≠ 同一页 → 同样错
      * 教训：**这一页的判定必须只用同一个坐标系**。
      */
-    int fd = open(so_path, O_RDONLY);
+    int fd = ncg_apk_open_ro(so_path);
     if (fd < 0) return 1;                    /* 保守：放宽权限，不误伤 */
     uint8_t cls;
     uint64_t shoff;
     uint16_t shnum, shstrndx, shentsize;
     if (ncg_elf_hdr(fd, &cls, &shoff, &shnum, &shstrndx, &shentsize) != 0
         || shnum > 4096) {
-        close(fd); return 1;
+        ncg_apk_close(fd); return 1;
     }
     ncg_shdr_t *shs = (ncg_shdr_t *)calloc(shnum, sizeof(ncg_shdr_t));
-    if (!shs) { close(fd); return 1; }
+    if (!shs) { ncg_apk_close(fd); return 1; }
     for (int i = 0; i < shnum; i++) {
         if (ncg_elf_shdr(fd, cls, shoff, shentsize, i, &shs[i]) != 0) {
-            free(shs); close(fd); return 1;
+            free(shs); ncg_apk_close(fd); return 1;
         }
     }
-    close(fd);
+    ncg_apk_close(fd);
 
     const uint64_t cur_page = sh_addr & ~(page - 1);
     int found = 0;
@@ -912,29 +914,29 @@ NC_VMP_FUNC
 __attribute__((section(NC_SEC_HEAD), used, retain, noinline))
 static int ncg_find_section(const char *so_path, const char *name,
                             ncg_shdr_t *out) {
-    int fd = open(so_path, O_RDONLY);
+    int fd = ncg_apk_open_ro(so_path);
     if (fd < 0) return -1;
     uint8_t cls;
     uint64_t shoff;
     uint16_t shnum, shstrndx, shentsize;
     if (ncg_elf_hdr(fd, &cls, &shoff, &shnum, &shstrndx, &shentsize) != 0) {
-        close(fd); return -1;
+        ncg_apk_close(fd); return -1;
     }
 
     ncg_shdr_t *shs = (ncg_shdr_t *)calloc(shnum, sizeof(ncg_shdr_t));
-    if (!shs) { close(fd); return -1; }
+    if (!shs) { ncg_apk_close(fd); return -1; }
     for (int i = 0; i < shnum; i++) {
         if (ncg_elf_shdr(fd, cls, shoff, shentsize, i, &shs[i]) != 0) {
-            free(shs); close(fd); return -1;
+            free(shs); ncg_apk_close(fd); return -1;
         }
     }
 
     const ncg_shdr_t *strh = &shs[shstrndx];
     char *strtab = (char *)calloc(strh->size + 1, 1);
-    if (!strtab) { free(shs); close(fd); return -1; }
-    if (pread(fd, strtab, strh->size, (off_t)strh->offset)
-        != (ssize_t)strh->size) {
-        free(strtab); free(shs); close(fd); return -1;
+    if (!strtab) { free(shs); ncg_apk_close(fd); return -1; }
+    if (ncg_apk_pread(fd, strtab, strh->size, (long)strh->offset)
+        != (long)strh->size) {
+        free(strtab); free(shs); ncg_apk_close(fd); return -1;
     }
 
     int found = -1;
@@ -945,7 +947,7 @@ static int ncg_find_section(const char *so_path, const char *name,
     }
     free(strtab);
     free(shs);
-    close(fd);
+    ncg_apk_close(fd);
     return found;
 }
 
@@ -1168,7 +1170,7 @@ static int ncg_derive_kso_bound(const char *so_path,
                                 char *pkg, size_t pkgcap,
                                 const uint8_t *slotdata,
                                 uint8_t k_out[16]) {
-    char apk_path[512];
+    char apk_path[1024];
 
     apk_path[0] = '\0';
     /* ⚠️ 2026-11-24 细分 fail-closed 码（原三个 return -12 混成一类）：
@@ -1409,23 +1411,9 @@ static int ncg_decrypt_one_seg(const void *base,
             int prot = PROT_READ;
             if (is_code) {
                 prot |= PROT_EXEC;
-                /* ⚠️ 2026-11-11 实验开关：NC_CODE_SEG_RWX
-                 *
-                 * 背景：VMP（Amice）改写过的函数需要运行期写入自己的
-                 * dispatch/token 区域，而这里原本只给 RX。实测开 --vmp 后
-                 * 必现 SIGSEGV / SEGV_ACCERR，崩溃地址低 12 位恒在页尾
-                 * （0xff0/0xff8），是典型的"写只读页"特征。
-                 * 同一份代码不开 --vmp 则完全正常（进程存活、签名校验通过）。
-                 *
-                 * 代价（如实，别低估）：RWX 段是 Frida 脚本的第一眼目标，
-                 * 也更容易被内存 dump —— 这是用「防动态分析」换「VMP 可用」。
-                 *
-                 * 默认不开。要验证推断时加 -DNC_CODE_SEG_RWX 重编 nox；
-                 * 长期方案应该是让 VMP 的数据落在独立可写段（amice 侧改），
-                 * 而不是把整个代码段放宽。 */
-#if defined(NC_CODE_SEG_RWX)
-                prot |= PROT_WRITE;
-#endif
+                /* 2026-12-29（nox issue #4 P3-2）：原 NC_CODE_SEG_RWX 死开关
+                 * 已删。docs/so防护架构.md §15.2/§15.4：VMP 数据在 .ncw/.ncs
+                 * （rw-），.ncx 只放代码与 wrapper（r-x），无需 RWX。 */
             } else {
                 /* 数据段：同页若含 .data/.bss（原始权限可写），保持 RW，
                  * 否则会误伤。判据：检查覆盖该段的整页范围内，
@@ -1494,7 +1482,7 @@ NC_VMP_FUNC
 __attribute__((section(NC_SEC_HEAD), used, retain, noinline))
 int ncg_head_unlock(const void *self_addr) {
     void *base;
-    char so_path[512];
+    char so_path[1024];
 
     /* ── 阶段追踪（2026-11-14）───────────────────────────────────────
      *
@@ -1560,7 +1548,7 @@ int ncg_head_unlock(const void *self_addr) {
     uint8_t scrbuf[NC_SLOT_SIZE];
     memset(slotdata, 0, sizeof(slotdata));
     ncg_trace_s(NCG_TR_U6_ENTER, so_path);
-    int fd = open(so_path, O_RDONLY);
+    int fd = ncg_apk_open_ro(so_path);
     if (fd < 0) {
         ncg_trace(NCG_TR_U6_FAIL);
         return -6;
@@ -1568,8 +1556,8 @@ int ncg_head_unlock(const void *self_addr) {
     ncg_trace_i(NCG_TR_U6_OK_FD, (long long)fd);
 
     ncg_trace(NCG_TR_U7_ENTER);
-    ssize_t got = pread(fd, slotdata, sizeof(slotdata), slot.offset);
-    close(fd);
+    long got = ncg_apk_pread(fd, slotdata, sizeof(slotdata), (long)slot.offset);
+    ncg_apk_close(fd);
     if (got < 32) {
         ncg_trace_i(NCG_TR_U7_FAIL, (long long)got);
         return -7;
@@ -1591,13 +1579,13 @@ int ncg_head_unlock(const void *self_addr) {
         ncg_shdr_t nks;
         if (ncg_find_section(so_path, NC_SEC_STUBSLOT, &nks) == 0
             && nks.size >= NC_OFF_FRAGS_ENC) {
-            int pfd = open(so_path, O_RDONLY);
+            int pfd = ncg_apk_open_ro(so_path);
             if (pfd >= 0) {
                 memset(scrbuf, 0, sizeof(scrbuf));
-                if (pread(pfd, scrbuf, 8, nks.offset) == 8
+                if (ncg_apk_pread(pfd, scrbuf, 8, (long)nks.offset) == 8
                     && ncg_magic_ok(scrbuf, NCG_MAGIC_SEED_STUB))
                     so_locked = 1;
-                close(pfd);
+                ncg_apk_close(pfd);
             }
         }
     }
@@ -2088,7 +2076,7 @@ int ncguard_unlock(void) {
     uint8_t slot_buf[NC_STUB_SIZE];
     int slot_ok = 0;
     {
-        char _p[512];
+        char _p[1024];
         Dl_info _di;
         memset(&_di, 0, sizeof(_di));
         if (dladdr((const void *)&ncguard_unlock, &_di) != 0
@@ -2129,7 +2117,7 @@ int ncguard_unlock(void) {
      *    原先 stub 自己 dladdr(&自身) 取这两个值，那是 non-call address use，
      *    会让 VMP 判定跳过它。现在取地址只发生在本函数（.text，不虚拟化）。 */
     {
-        char _sp[512];
+        char _sp[1024];
         uintptr_t _base = 0;
         Dl_info _di;
         int _ok = 0;
@@ -2161,7 +2149,7 @@ int ncguard_unlock(void) {
      * ⚠️ 失败静默：ncg_report_flush 内部吞掉所有 I/O 错误，绝不影响解锁。
      * ⚠️ 失败时也要打 —— 失败时的段状态恰恰最需要看。 */
     {
-        char _rp[512];
+        char _rp[1024];
         uintptr_t _rbase = 0;
         Dl_info _rdi;
         memset(&_rdi, 0, sizeof(_rdi));
@@ -2309,12 +2297,13 @@ static void ncg_boot_init(void) {
  */
 __attribute__((noinline))
 static size_t ncg_path_from_maps_line(const char *line, char *out, size_t cap,
-                                      const char *self_pkg) {
+                                      const char *self_pkg,
+                                      const char *baseapk, size_t blen) {
     /* 只认行尾就是 base.apk 的（排除 `base.apk!/lib/...` 这种 APK 内
      * zip 路径 —— 那是加载 .so 用的，不是 APK 本体）。 */
-    const char *p = strstr(line, "base.apk");
+    const char *p = strstr(line, baseapk);
     if (!p) return 0;
-    const char *after = p + 8;                 /* strlen("base.apk") */
+    const char *after = p + blen;
     if (*after == ']') return 0;               /* anon 行，明确拒绝 */
     if (*after != '\0' && *after != '\n' && *after != ' ') return 0;
 
@@ -2386,7 +2375,10 @@ __attribute__((noinline))
 static int ncg_pkg_from_so_path(const char *so_path, char *out, size_t cap) {
     if (!so_path || !out || cap < 2) return -1;
     /* 找 ".../<段>/lib/<abi>/xxx.so" 里的 "/lib/" */
-    const char *lib = strstr(so_path, "/lib/");
+    char _lb[16];
+    const char *_lbs = ncg_path_s(NCG_PATH_LIBSLASH, _lb, sizeof(_lb));
+    if (!_lbs) return -1;
+    const char *lib = strstr(so_path, _lbs);
     if (!lib || lib == so_path) return -1;
     /* 往回找这一段之前的 '/' */
     const char *end = lib;                      /* 指向 '/lib/' 的 '/' */
@@ -2436,15 +2428,18 @@ void ncg_probe_instances_fwd(const void *self_base) {
 
     int fd = open(mp, O_RDONLY);
     if (fd < 0) return;
+    char _ln[16];
+    const char *_lns = ncg_path_s(NCG_PATH_LIBNC, _ln, sizeof(_ln));
+    if (!_lns) { close(fd); return; }
 
     /* ⚠️ 2026-12-16 修：原来这里是 `static char buf[512]`（文件作用域
      * → 进 .bss）。三个这样的 buf = +1.5KB 的 .bss → **踩 K-10 / K-01**：
      * .bss 变大 → .ncxhr/.ncxr 与 .bss 的页面归属变 →
      * ncg_page_has_writable_neighbor 判定变 → SIGILL，而崩溃点完全不
      * 指向"多了一个数组"。K-10 的修法就是【放栈上】。
-     * 512B 很小（本函数已有 char line[600] 在栈上），改栈上零风险。 */
+     * 512B 很小（本函数已有 char line[1024] 在栈上），改栈上零风险。 */
     char buf[512];
-    char line[600];
+    char line[1024];
     size_t ll = 0;
     ssize_t n;
     int lines = 0;
@@ -2462,7 +2457,7 @@ void ncg_probe_instances_fwd(const void *self_base) {
             line[ll] = 0;
             ll = 0;
 
-            if (!strstr(line, "libnc.so")) continue;
+            if (!strstr(line, _lns)) continue;
             lines++;
 
             /* 记录映射区间的起止地址（用于数实例） */
@@ -2622,6 +2617,11 @@ int ncg_scan_maps_for_base_apk(const char *maps_path,
         ncg_trace_s(NCG_TR_U1_ROOTCAND_OK, self_pkg[0] ? self_pkg : "(none)");
     }
 
+    char _ba[16];
+    const char *_bas = ncg_path_s(NCG_PATH_BASEAPK, _ba, sizeof(_ba));
+    if (!_bas) { close(fd); return -1; }
+    const size_t _bl = strlen(_bas);
+
     /* maps 可能上百 KB，按块读，逐行拼装。
      * buf 只是【读块】，line 才累积一行 —— 换行符跨块时 ll 继续累积，
      * 所以 buf 小于 line 不影响正确性。 */
@@ -2630,9 +2630,9 @@ int ncg_scan_maps_for_base_apk(const char *maps_path,
      * .bss 变大 → .ncxhr/.ncxr 与 .bss 的页面归属变 →
      * ncg_page_has_writable_neighbor 判定变 → SIGILL，而崩溃点完全不
      * 指向"多了一个数组"。K-10 的修法就是【放栈上】。
-     * 512B 很小（本函数已有 char line[600] 在栈上），改栈上零风险。 */
+     * 512B 很小（本函数已有 char line[1024] 在栈上），改栈上零风险。 */
     char buf[512];
-    char line[600];
+    char line[1024];
     size_t ll = 0;
     ssize_t n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
@@ -2641,7 +2641,8 @@ int ncg_scan_maps_for_base_apk(const char *maps_path,
             if (c == '\n' || ll + 1 >= sizeof(line)) {
                 line[ll] = 0;
                 ll = 0;
-                if (ncg_path_from_maps_line(line, out, cap, self_pkg) > 0) {
+                if (ncg_path_from_maps_line(line, out, cap, self_pkg,
+                                            _bas, _bl) > 0) {
                     /* 最终判据：能读才算数（防"格式合法但文件不存在"）。
                      *
                      * ⚠️⚠️ 2026-11-25 真机事故（Nivii）：这里原本是

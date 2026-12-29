@@ -26,7 +26,14 @@ typedef enum {
     NCG_PATH_ENVNAME  = 5,   /* "NCG_REPORT_PATH" —— 宿主测试重定向环境变量名 */
     NCG_PATH_PRIMARY  = 6,   /* "/storage/self/primary" —— 当前用户主存储（多用户下
                               * 与 emulated/0 不同，2026-11-25 加）*/
-    NCG_PATH_COUNT    = 7
+    /* 2026-12-29（nox issue #4 P3-5）：此前散在 .rodata 的明文字面量 */
+    NCG_PATH_PROCROOT = 7,   /* "/proc/self/root" */
+    NCG_PATH_BASEAPK  = 8,   /* "base.apk" */
+    NCG_PATH_SLASHBASEAPK = 9, /* "/base.apk" */
+    NCG_PATH_LIBSLASH = 10,  /* "/lib/" */
+    NCG_PATH_LIBNC    = 11,  /* "libnc.so" */
+    NCG_PATH_ANDROIDDIR = 12,/* "/Android/" */
+    NCG_PATH_COUNT    = 13
 } ncg_path_id;
 
 /* 取第 id 条路径的明文写入 buf，返回 buf；失败返回 NULL。

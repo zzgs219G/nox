@@ -88,6 +88,37 @@ static const uint8_t ncg_path_blob_primary[] = {
     0x68, 0x43, 0x4A, 0xDF, 0x5F, 0xF8, 0x93, 0x16, 0x3B,
 };
 
+/* msg_id=7  明文 "/proc/self/root"（15 字节） */
+static const uint8_t ncg_path_blob_procroot[] = {
+    0xD8, 0x59, 0x93, 0xE9, 0x6C, 0x26, 0xDA, 0x13, 0xA3, 0xA2, 0xCA, 0x9C,
+    0xB7, 0x91, 0xDF,
+};
+
+/* msg_id=8  明文 "base.apk"（8 字节） */
+static const uint8_t ncg_path_blob_baseapk[] = {
+    0x24, 0x88, 0xC9, 0x62, 0xB3, 0xF1, 0x4F, 0x82,
+};
+
+/* msg_id=9  明文 "/base.apk"（9 字节） */
+static const uint8_t ncg_path_blob_slashbaseapk[] = {
+    0xB4, 0x0A, 0x12, 0x9A, 0x75, 0x09, 0xF8, 0xAA, 0xF3,
+};
+
+/* msg_id=10  明文 "/lib/"（5 字节） */
+static const uint8_t ncg_path_blob_slashlib[] = {
+    0x38, 0xC7, 0xAE, 0xCD, 0xE2,
+};
+
+/* msg_id=11  明文 "libnc.so"（8 字节） */
+static const uint8_t ncg_path_blob_libncso[] = {
+    0xD3, 0xA5, 0x5E, 0x06, 0xB5, 0xA8, 0x38, 0xBC,
+};
+
+/* msg_id=12  明文 "/Android/"（9 字节） */
+static const uint8_t ncg_path_blob_androiddir[] = {
+    0x52, 0x46, 0xD5, 0xBF, 0xC1, 0x43, 0x0E, 0xA2, 0xE6,
+};
+
 /* 表：与 ncg_path_id 一一对应。顺序必须与枚举一致。 */
 static const struct {
     const uint8_t *blob;
@@ -100,6 +131,12 @@ static const struct {
     { ncg_path_blob_logname,  (uint8_t)sizeof(ncg_path_blob_logname) },
     { ncg_path_blob_envname,  (uint8_t)sizeof(ncg_path_blob_envname) },
     { ncg_path_blob_primary,  (uint8_t)sizeof(ncg_path_blob_primary) },
+    { ncg_path_blob_procroot, (uint8_t)sizeof(ncg_path_blob_procroot) },
+    { ncg_path_blob_baseapk,  (uint8_t)sizeof(ncg_path_blob_baseapk) },
+    { ncg_path_blob_slashbaseapk, (uint8_t)sizeof(ncg_path_blob_slashbaseapk) },
+    { ncg_path_blob_slashlib, (uint8_t)sizeof(ncg_path_blob_slashlib) },
+    { ncg_path_blob_libncso,  (uint8_t)sizeof(ncg_path_blob_libncso) },
+    { ncg_path_blob_androiddir, (uint8_t)sizeof(ncg_path_blob_androiddir) },
 };
 
 /* ── 密钥流解密（就地写入调用方缓冲）───────────────────────────────
