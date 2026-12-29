@@ -150,6 +150,9 @@ CFLAGS_BASE = [
 LDFLAGS_BASE = [
     '-Wl,--gc-sections',
     '-Wl,--build-id=none',
+    # Android 15+ 16KB 页设备：LOAD 段按 16KB 对齐（nox issue #4 P3-4）。
+    # 消费方 artifact-pipeline/protect.sh 已有同一 flag；nox protect 补齐。
+    '-Wl,-z,max-page-size=16384',
 ]
 
 # 版本脚本：只导出 JNI 短名绑定必需的符号，其余全 local。
