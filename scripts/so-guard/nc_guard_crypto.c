@@ -206,6 +206,13 @@ static void ncguard_head_decrypt(const uint8_t k[16],
     /* 解 master 段。失败不阻断 —— master 保持全零时 ncg_head_unlock
      * 会判定"未锁"返回 0（fail-safe：未锁状态下 .ncx 本就是明文）。 */
     ncguard_headro_unlock(k, slot, img_base);
+
+    /* 2027-01-01：head 解密完成后把 .xv3n 所在页恢复成只读+可执行（RX）。
+     * 之前只 mprotect 成 RWX 解密，之后没恢复 → 进程 maps 永久留一页 rwxp
+     * （#16 探针会判可疑 W+X 映射）。该页只覆盖可执行段（.xv3n / .ncr），
+     * 解密后只执行不再改写；master 清零在 .text 侧，不依赖写这页。
+     * mprotect 失败不回滚已完成的解密（回滚反而破坏解锁），仅保持现状。 */
+    (void) mprotect((void *) s, e - s, PROT_READ | PROT_EXEC);
 }
 
 /* 校验 .ncxh 密文的 HMAC（P0-b）。
